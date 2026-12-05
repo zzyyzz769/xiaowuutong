@@ -1,0 +1,73 @@
+test_boundary (test_engine.EngineTests.test_boundary) ... ok
+test_clean (test_engine.EngineTests.test_clean) ... ok
+test_conflict (test_engine.EngineTests.test_conflict) ... ok
+test_diff (test_engine.EngineTests.test_diff) ... ok
+test_evidence (test_engine.EngineTests.test_evidence) ... ok
+test_exception (test_engine.EngineTests.test_exception) ... ok
+test_extract (test_engine.EngineTests.test_extract) ... ok
+test_fail (test_engine.EngineTests.test_fail) ... ok
+test_missing (test_engine.EngineTests.test_missing) ... ok
+test_sim (test_engine.EngineTests.test_sim) ... ok
+test_tests (test_engine.EngineTests.test_tests) ... ok
+test_full_workflow (test_http.HTTPTests.test_full_workflow) ... 127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/login HTTP/1.1" 200 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/login HTTP/1.1" 200 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/login HTTP/1.1" 200 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/compile HTTP/1.1" 200 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/compile HTTP/1.1" 403 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/compile HTTP/1.1" 200 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/publish HTTP/1.1" 400 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/publish HTTP/1.1" 200 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/evaluate HTTP/1.1" 200 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/submit HTTP/1.1" 400 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/submit HTTP/1.1" 200 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/approve HTTP/1.1" 403 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/approve HTTP/1.1" 403 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/approve HTTP/1.1" 200 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/approve HTTP/1.1" 200 -
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/applications HTTP/1.1" 200 -
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f95300>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f95d50>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f95f30>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f96020>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f964d0>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f965c0>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f963e0>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f96b60>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f96a70>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f96c50>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f96f20>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f97010>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/usr/lib/python3.13/email/feedparser.py:59: ResourceWarning: unclosed database in <sqlite3.Connection object at 0x7fae98f97100>
+  self._lines = deque()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+127.0.0.1 - - [04/Dec/2026 06:57:06] "POST /api/audit HTTP/1.1" 403 -
+ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 0.575s
+
+OK

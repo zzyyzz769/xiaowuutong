@@ -739,12 +739,10 @@ class CampusRAG:
         """使用 PyMuPDF 渲染页面，再由 RapidOCR 在本地识别中文。"""
         try:
             import fitz
-            import numpy as np
-            from PIL import Image
-            from rapidocr_onnxruntime import RapidOCR
+            from rapidocr import RapidOCR
         except ImportError as exc:
             raise RuntimeError(
-                "扫描件 OCR 需要安装 pymupdf、rapidocr_onnxruntime、numpy 和 pillow。"
+                "扫描件 OCR 需要安装 pymupdf、rapidocr、onnxruntime、numpy 和 pillow。"
             ) from exc
         if self._ocr_engine is None:
             self._ocr_engine = RapidOCR()
@@ -752,12 +750,8 @@ class CampusRAG:
             if page_index < 0 or page_index >= len(pdf):
                 return ""
             pixmap = pdf[page_index].get_pixmap(matrix=fitz.Matrix(2.5, 2.5), alpha=False)
-            image = Image.open(io.BytesIO(pixmap.tobytes("png"))).convert("RGB")
-            result, _ = self._ocr_engine(np.asarray(image))
-        return "\n".join(
-            str(item[1]).strip() for item in (result or [])
-            if len(item) >= 2 and str(item[1]).strip()
-        )
+            result = self._ocr_engine(pixmap.tobytes("png"))
+        return "\n".join(line.strip() for line in (result.txts or ()) if line.strip())
 
     def _load_file(
         self, group: str, filename: str, use_ocr: bool = False

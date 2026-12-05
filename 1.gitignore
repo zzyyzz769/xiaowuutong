@@ -1,5 +1,11 @@
+.env
+.env.*
+!.env.example
+.venv/
 __pycache__/
 *.pyc
 *.db
-.env
-.venv/
+*.db-*
+*.sqlite*
+/data/
+/chroma_db/

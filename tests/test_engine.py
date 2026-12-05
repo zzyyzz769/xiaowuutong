@@ -1,7 +1,7 @@
 import sys, unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from engine import *
+from rulelens_engine import *
 S='绩点不低于3.5。专业排名在前20%。无挂科记录。需提交成绩单和申请表。审批流程：辅导员→教务处。'
 class EngineTests(unittest.TestCase):
  def setUp(self):self.p=validate(compile_local(S,'奖学金'))

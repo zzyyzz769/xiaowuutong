@@ -16,20 +16,56 @@ def now():return datetime.now(timezone.utc).isoformat(timespec='seconds')
 def init():
     with closing(db()) as c, c:
         c.executescript('CREATE TABLE IF NOT EXISTS policies(id INTEGER PRIMARY KEY, title TEXT, body TEXT, created TEXT); CREATE TABLE IF NOT EXISTS applications(id INTEGER PRIMARY KEY, policy_id INTEGER, owner TEXT, profile TEXT, materials TEXT, stage INTEGER DEFAULT 0, status TEXT DEFAULT "pending", created TEXT); CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor TEXT, action TEXT, detail TEXT, created TEXT);')
+        c.execute("CREATE TABLE IF NOT EXISTS replacements(old_id INTEGER PRIMARY KEY, new_id INTEGER UNIQUE NOT NULL)")
 def audit(c,actor,action,detail=''):
     c.execute('INSERT INTO audit(actor,action,detail,created) VALUES(?,?,?,?)',(actor,action,str(detail)[:300],now()))
 def policy(c,id):
     r=c.execute('SELECT * FROM policies WHERE id=?',(int(id),)).fetchone()
     if not r:raise ValueError('应用不存在')
     return json.loads(r['body'])
+def policy_updates(connection, owner):
+    rows = connection.execute(
+        """SELECT a.*, p.title, p.body FROM applications a
+           JOIN policies p ON p.id=a.policy_id
+           WHERE a.owner=? AND EXISTS (SELECT 1 FROM replacements WHERE old_id=a.policy_id)""",
+        (owner,),
+    )
+    updates = []
+    for row in rows:
+        latest = connection.execute(
+            """WITH RECURSIVE versions(id) AS (
+                SELECT ? UNION ALL SELECT r.new_id FROM replacements r JOIN versions v ON r.old_id=v.id
+            ) SELECT max(id) FROM versions""", (row["policy_id"],)
+        ).fetchone()[0]
+        profile = json.loads(row["profile"])
+        current = policy(connection, latest)
+        updates.append({"application": row["id"], "title": current["title"],
+                        "old": evaluate(json.loads(row["body"]), profile)["status"],
+                        "new": evaluate(current, profile)["status"], "version": latest})
+    return updates
+
+
 def dispatch(action, d, role, owner):
     if action in ('compile','extract','inspect','test','simulate','publish','diff','audit','repair','regression') and role!='admin':raise PermissionError('需要管理员权限')
     with closing(db()) as c, c:
         if action=='compile':
             source=d['source'].strip();title=d.get('title','')
             if not source or len(source)>50000:raise ValueError('制度正文须为1—50000字符')
-            p=compile_ai(source,title,{'base':os.getenv('RULELENS_BASE_URL','http://localhost:11434/v1'),'model':os.getenv('RULELENS_MODEL','qwen2.5:7b')}) if d.get('ai') else compile_local(source,title)
-            result={'policy':p,'issues':inspect(p)};audit(c,owner,'compile',p['mode'])
+            notice = ""
+            if d.get("ai"):
+                try:
+                    p = compile_ai(source, title, {
+                        "base": os.getenv("RULELENS_BASE_URL", "http://localhost:11434/v1"),
+                        "model": os.getenv("RULELENS_MODEL", os.getenv("CAMPUS_LLM_MODEL", "qwen2.5:7b")),
+                    })
+                except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+                    p = compile_local(source, title)
+                    reason = f"HTTP {exc.code}" if getattr(exc, "code", None) else "连接或响应格式异常"
+                    notice = f"模型编译未完成（{reason}），已用本地规则生成草案。请核对原文和待解释条款。"
+            else:
+                p = compile_local(source, title)
+            result = {"policy": p, "issues": inspect(p), "notice": notice}
+            audit(c,owner,"compile",p["mode"])
         elif action=='extract':result={'source':extract(d['filename'],base64.b64decode(d['data'],validate=True))}
         elif action=='inspect':result=inspect(validate(d['policy']))
         elif action=='test':result=test_cases(validate(d['policy']))
@@ -40,13 +76,28 @@ def dispatch(action, d, role, owner):
         elif action=='regression':
             a,b=validate(d['old']),validate(d['new']); result=[{**x,'new':evaluate(b,x['profile'])['status']} for x in test_cases(a)]
         elif action=='publish':
+            c.execute("BEGIN IMMEDIATE")
             p=validate(d['policy']);
             if not d.get('confirm') or inspect(p):raise ValueError('必须人工确认且解决全部检测疑点后才能发布')
+            previous = d.get("previous_id")
+            if previous is not None:
+                policy(c, previous)
+                if c.execute("SELECT 1 FROM replacements WHERE old_id=?", (previous,)).fetchone():
+                    raise ValueError("此版本已更新，请重新选择当前版本")
             p['reviewed']=True;cur=c.execute('INSERT INTO policies(title,body,created) VALUES(?,?,?)',(p['title'],json.dumps(p,ensure_ascii=False),now()));result={'id':cur.lastrowid};audit(c,owner,'publish',cur.lastrowid)
-        elif action=='catalog':result=[{'id':r['id'],'title':r['title'],'policy':json.loads(r['body'])} for r in c.execute('SELECT * FROM policies ORDER BY id DESC')]
+            if previous is not None:
+                c.execute("INSERT INTO replacements VALUES (?, ?)", (previous, cur.lastrowid))
+        elif action=='catalog':result=[{'id':r['id'],'title':r['title'],'policy':json.loads(r['body'])} for r in c.execute('SELECT * FROM policies WHERE id NOT IN (SELECT old_id FROM replacements) ORDER BY id DESC')]
+        elif action == "updates":
+            if role != "student":
+                raise PermissionError("仅学生可查看自己的政策更新")
+            result = policy_updates(c, owner)
         elif action=='evaluate':result=evaluate(policy(c,d['id']),d['profile'])
         elif action=='submit':
             if role!='student':raise PermissionError('仅学生可提交')
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("SELECT 1 FROM replacements WHERE old_id=?", (int(d["id"]),)).fetchone():
+                raise ValueError("制度已更新，请重新选取当前业务后预审")
             p=policy(c,d['id']); profile=d['profile']; materials=d.get('materials',[])
             if evaluate(p,profile)['status']!='pass':raise ValueError('预审未通过或资料不足')
             if not all(m in materials for m in p['materials']):raise ValueError('材料尚未齐全')

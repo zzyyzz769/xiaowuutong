@@ -31,3 +31,12 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(call("approve", app, "admin", "manager")["status"], "approved")
                 self.assertEqual(call("applications", {}, "student", "alice")[0]["status"], "approved")
                 self.assertEqual(call("audit", {}, "admin", "manager")[0]["actor"], "manager")
+                revised = call("compile", {"source": service.DEMO.replace("3.5", "3.9")}, "admin", "manager")["policy"]
+                updated = call("publish", {"policy": revised, "confirm": True, "previous_id": policy_id},
+                               "admin", "manager")["id"]
+                self.assertEqual([row["id"] for row in call("catalog", {}, "student", "alice")], [updated])
+                self.assertEqual(call("updates", {}, "student", "alice")[0]["new"], "fail")
+                self.assertEqual(call("updates", {}, "student", "bob"), [])
+                self.assertEqual(call("applications", {}, "student", "alice")[0]["status"], "approved")
+                with self.assertRaises(ValueError):
+                    call("submit", data, "student", "alice")

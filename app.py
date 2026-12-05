@@ -1,31 +1,36 @@
 """校务通 Streamlit 前端。启动：python -m streamlit run app.py"""
 
+from pathlib import Path
+import base64
 import hashlib
 import html
+import altair as alt
+import pandas as pd
+import os
 import re
 from datetime import date, datetime, time
 
 import streamlit as st
 import streamlit.components.v1 as components
 
-from rulelens_ui import show_rulelens
+from rulelens_ui import show_rulelens, question_tools
 
 from rag_core import GROUPS, ROLE_ACCESS, ROLE_NAMES, CampusRAG
 
 
-st.set_page_config(page_title="校务通 · 校园工作台", page_icon="🎓", layout="wide")
+st.set_page_config(page_title="校务通·智行", page_icon="🎓", layout="wide")
 st.markdown(
     """
     <style>
     :root {
         color-scheme: only light;
-        --campus-blue: #0064E6;
-        --campus-blue-soft: #edf5ff;
+        --campus-blue: #1c705e;
+        --campus-blue-soft: #e7efe4;
         --campus-ink: #252a31;
         --campus-muted: #5c6673;
         --campus-line: #d9dee5;
         --campus-paper: #ffffff;
-        --campus-canvas: #f4f6f8;
+        --campus-canvas: #f6f3ec;
     }
     html, body, .stApp, [data-testid="stAppViewContainer"],
     [data-testid="stBottom"], [data-testid="stBottom"] > div {
@@ -52,13 +57,13 @@ st.markdown(
         color: var(--campus-muted) !important;
         background: transparent !important;
     }
-    .stAppViewContainer > .main .block-container {
-        max-width: 1440px;
-        padding: 1.6rem 2.4rem 4rem;
+    .stMainBlockContainer {
+        max-width: 1160px;
+        padding: 1.8rem 2rem 3rem;
     }
     [data-testid="stSidebar"], [data-testid="stSidebar"] > div,
     [data-testid="stSidebarContent"] {
-        background: #f8fafc !important;
+        background: #f3f2e9 !important;
         color: var(--campus-ink) !important;
     }
     [data-testid="stSidebar"] { border-right: 1px solid var(--campus-line); }
@@ -84,16 +89,29 @@ st.markdown(
         gap: 24px; padding: 5px 0 22px; margin-bottom: 22px;
         border-bottom: 1px solid var(--campus-line);
     }
-    .workspace-head h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 8px; font-weight: 680; }
+    .workspace-head {
+        background: linear-gradient(120deg, #ffffff 44%, #e8e4ce);
+        border: 1px solid #dddcc9;
+        border-radius: 14px;
+        padding: 17px 20px;
+    }
+    [data-testid="stMetric"] {
+        background: white;
+        border: 1px solid #dfe8f3;
+        border-radius: 12px;
+        padding: 12px 14px;
+    }
+    [data-testid="stMetricValue"] { font-size: 1.6rem; }
+    .workspace-head h1 { font-size: 1.65rem; line-height: 1.2; margin: 0 0 8px; font-weight: 680; }
     .workspace-head p { margin: 0; color: var(--campus-muted); font-size: .95rem; }
     .local-status {
-        flex: none; color: #0053bd; background: var(--campus-blue-soft);
+        flex: none; color: #175544; background: var(--campus-blue-soft);
         border: 1px solid #c9defa; border-radius: 999px;
         padding: 6px 12px; font-size: .78rem; font-weight: 600;
     }
     .login-panel { padding: 4px 0 20px; }
     .login-kicker, .section-kicker {
-        color: #0053bd; font-size: .76rem; font-weight: 700;
+        color: #175544; font-size: .76rem; font-weight: 700;
         letter-spacing: .1em; margin: 6px 0;
     }
     .login-panel h2 { margin: 4px 0 8px; font-size: 1.75rem !important; }
@@ -103,7 +121,7 @@ st.markdown(
         padding: 12px 14px; margin-bottom: 8px; border: 1px solid var(--campus-line);
         border-radius: 10px; background: var(--campus-paper); color: var(--campus-ink);
     }
-    .user-badge span { color: #0053bd; font-size: .8rem; font-weight: 650; }
+    .user-badge span { color: #175544; font-size: .8rem; font-weight: 650; }
     .quick-title { font-size: 1.05rem; font-weight: 650; margin: 0 0 4px; }
     .quick-copy { color: var(--campus-muted); font-size: .9rem; min-height: 46px; line-height: 1.65; }
     .stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {
@@ -121,7 +139,7 @@ st.markdown(
     }
     .stButton > button:hover, .stDownloadButton > button:hover,
     .stFormSubmitButton > button:hover {
-        border-color: var(--campus-blue) !important; color: #0053bd !important;
+        border-color: var(--campus-blue) !important; color: #175544 !important;
         background: var(--campus-blue-soft) !important;
     }
     .stButton > button[kind^="primary"], .stFormSubmitButton > button[kind^="primary"],
@@ -132,7 +150,7 @@ st.markdown(
     .stButton > button[kind^="primary"]:hover, .stFormSubmitButton > button[kind^="primary"]:hover,
     button[data-testid="stBaseButton-primary"]:hover,
     button[data-testid="stBaseButton-primaryFormSubmit"]:hover {
-        background: #0053bd !important; color: #ffffff !important;
+        background: #175544 !important; color: #ffffff !important;
     }
     div[data-testid="stForm"] {
         border: 0 !important; background: transparent !important; box-shadow: none !important;
@@ -168,10 +186,10 @@ st.markdown(
     }
     [data-testid="stRadio"] [role="radiogroup"] label:hover { border-color: #9dbfdf; }
     [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) {
-        border-color: #b8d3f7; background: var(--campus-blue-soft);
+        border-color: #bccfba; background: var(--campus-blue-soft);
     }
     [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) p {
-        color: #0053bd !important; font-weight: 650;
+        color: #175544 !important; font-weight: 650;
     }
     [data-testid="stSidebar"] [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) {
         border-color: #c9defa;
@@ -277,7 +295,7 @@ st.markdown(
         font-size: .78rem; font-weight: 700; letter-spacing: .04em;
         margin-bottom: 7px; color: #5c6673;
     }
-    .message-label.user { color: #0053bd; }
+    .message-label.user { color: #175544; }
     .question-text { font-size: 1rem; font-weight: 600; line-height: 1.7; white-space: pre-wrap; }
     .answer-text {
         color: var(--campus-ink); font-size: 1rem; line-height: 1.8;
@@ -309,17 +327,17 @@ st.markdown(
     .week-schedule thead th:first-child {
         left: 0; z-index: 4; width: 112px; min-width: 112px;
     }
-    .week-schedule thead th.today { background: #dceaff; color: #0053bd; }
+    .week-schedule thead th.today { background: #dce9d7; color: #175544; }
     .week-schedule tbody td { min-height: 104px; height: 112px; vertical-align: top; }
     .week-schedule .period-cell {
         position: sticky; left: 0; z-index: 1; width: 112px; min-width: 112px;
-        background: #f8fafc; vertical-align: middle;
+        background: #f3f2e9; vertical-align: middle;
     }
     .week-schedule .period-cell strong { display: block; color: #334155; font-size: .88rem; }
     .week-schedule .period-cell small { display: block; margin-top: 7px; color: #6b7684; line-height: 1.55; }
     .week-course {
         margin: 0 0 7px; padding: 9px 8px; border-left: 3px solid #3b82f6;
-        border-radius: 6px; background: #edf5ff; text-align: left; color: #252a31;
+        border-radius: 6px; background: #e7efe4; text-align: left; color: #252a31;
     }
     .week-course:last-child { margin-bottom: 0; }
     .week-course strong { display: block; color: #174f96; font-size: .88rem; line-height: 1.5; }
@@ -341,7 +359,7 @@ st.markdown(
     [data-testid="stFileUploaderDropzone"],
     [data-testid="stFileUploaderDropzone"] div,
     [data-testid="stFileUploaderFile"], [data-testid="stFileChip"] {
-        background-color: #f8fafc !important; color: var(--campus-ink) !important;
+        background-color: #f3f2e9 !important; color: var(--campus-ink) !important;
         border-color: #b8c4d1 !important;
     }
     [data-testid="stFileUploaderDropzone"] {
@@ -361,7 +379,7 @@ st.markdown(
     mark { background: #f1df55; color: #252a31; padding: 1px 2px; }
     ::selection { background: #c9defa; color: #20242a; }
     @media (max-width: 768px) {
-        .stAppViewContainer > .main .block-container { padding: 1rem 1rem 3rem; }
+        .stMainBlockContainer { padding: 1rem 1rem 3rem; }
         .workspace-head { align-items: flex-start; flex-direction: column; gap: 12px; }
         .workspace-head h1 { font-size: 1.65rem; }
         .quick-copy { min-height: 0; }
@@ -525,14 +543,23 @@ rag = get_rag("qwen2.5:7b", "bge-m3", "http://localhost:11434")
 if "user" not in st.session_state:
     st.session_state.user = None
 
-st.markdown(
-    "<div class='workspace-brand'><strong>校务通</strong><span>CAMPUS WORKSPACE</span></div>",
-    unsafe_allow_html=True,
-)
-st.caption("本地智能校务 · 校园社区 · 学习与生活服务")
+@st.cache_data
+def campus_art():
+    return base64.b64encode((Path(__file__).parent / "assets" / "campus.webp").read_bytes()).decode("ascii")
+
+
+def campus_cover(compact=False):
+    height = "155px" if compact else "clamp(190px,36vw,410px)"
+    st.markdown(f"""<div style="border-radius:18px;overflow:hidden;background:#153f50">
+      <div role="img" aria-label="树荫下的校园图书馆插画" style="height:{height};background:url(data:image/webp;base64,{campus_art()}) center 55% / cover"></div>
+      <div style="padding:15px 22px;color:#ffefd2;font-size:1.5rem;font-weight:650">校务通 · 智行</div>
+    </div>""", unsafe_allow_html=True)
+
 
 if not st.session_state.user:
-    _, login_column, _ = st.columns([0.45, 1.1, 0.45])
+    cover_column, login_column = st.columns([1.22, 1], gap="large")
+    with cover_column:
+        campus_cover()
     with login_column:
         if st.session_state.get("login_notice"):
             st.info(st.session_state.pop("login_notice"))
@@ -561,13 +588,11 @@ if not st.session_state.user:
                     st.error(str(exc))
                 except Exception as exc:
                     st.error(f"登录暂时失败：{exc}")
-        with st.expander("首次运行的本地演示账户"):
-            st.code(
-                "学生：student / Student@123\n"
-                "辅导员：counselor / Counselor@123\n"
-                "管理员：admin / Admin@123"
-            )
-            st.warning("演示密码仅用于初次登录，请登录后立即修改。")
+        with st.expander("首次登录与账号帮助"):
+            initial = rag.initial_accounts()
+            st.table([{"身份": label, "用户名": name, "密码": initial.get(name,"请使用修改后的密码")}
+                      for name,label in (("admin","管理员"),("student","学生"),("counselor","辅导员"))])
+            st.caption("已经修改过密码的账号，请使用修改后的密码。等待解锁不会重置密码。")
     st.stop()
 
 user = st.session_state.user
@@ -601,11 +626,11 @@ if user.get("must_change_password"):
 
 nav_groups = {
     "智能校务": ["工作台", "教务问答", "办事向导"],
-    "校园生活": ["消息中心", "校园社区", "校园服务"],
+    "校园工具": ["消息中心", "校园服务", "校园社区"],
     "知识管理": ["我的知识库", "知识治理", "评测中心", "版本对比"],
     "运营管理": ["数据看板"],
 }
-nav_groups["智能校务"].append("规镜 AI")
+nav_groups["智能校务"].append("智行办事")
 if user["role"] == "admin":
     nav_groups["运营管理"] += ["文档管理", "自动诊断", "审计日志", "系统维护"]
 
@@ -630,7 +655,7 @@ def open_page(target: str, subpage: str = "") -> None:
 
 
 page_descriptions = {
-    "规镜 AI": "检查制度条款、模拟版本影响，并办理已发布的制度业务。",
+    "智行办事": "检查制度条款、模拟版本影响，并办理已发布的制度业务。",
     "工作台": "常用入口、今日安排和最近动态，一眼找到下一步要做的事。",
     "消息中心": "集中查看私信、评论回复、活动报名和内容审核结果。",
     "教务问答": "从权限范围内的制度中找依据，给出结论、要点和可信来源。",
@@ -675,11 +700,23 @@ with st.sidebar:
     )
     st.divider()
 
+    qa_api = None
+    if user["role"] == "admin":
+        with st.expander("问答 API"):
+            if st.checkbox("本次登录使用外部模型"):
+                st.caption("问题和本次命中的制度摘录会发送到你填写的服务地址。")
+                endpoint = st.text_input("兼容接口地址",placeholder="https://服务域名/v1").strip()
+                model_id = st.text_input("模型或接入点 ID").strip()
+                secret = st.text_input("API 密钥",type="password").strip()
+                if endpoint.startswith("https://") and model_id and secret:
+                    qa_api = {"base":endpoint, "model":model_id, "key":secret}
+                else:
+                    st.caption("填写完整的 HTTPS 地址、模型和密钥后启用。")
     with st.expander("本地模型设置"):
         llm_model = st.selectbox(
             "本地回答模型",
             ["qwen2.5:7b", "qwen2.5:3b", "qwen:1.8b"],
-            index=0,
+            index=1 if os.getenv("CAMPUS_LLM_MODEL") == "qwen2.5:3b" else 0,
             on_change=on_model_change,
         )
         if llm_model == "qwen2.5:7b":
@@ -918,8 +955,35 @@ def render_documents() -> None:
         }
         for d in docs
     ]
+    dimension = st.radio("按什么查看馆藏", ["分组", "版本状态", "学年度"], horizontal=True)
+    frame = pd.DataFrame(rows)
+    counts = frame.groupby(dimension).size().reset_index(name="文档数")
+    pick = alt.selection_point(name="category",fields=[dimension],on="click")
+    chart = alt.Chart(counts).mark_arc(innerRadius=52,outerRadius=90,stroke="#faf6ec").encode(
+        theta="文档数:Q",color=alt.Color(f"{dimension}:N",scale=alt.Scale(range=["#27725d","#c67947","#bea046","#6578a1","#956482"])),
+        opacity=alt.condition(pick,alt.value(1),alt.value(0.35)),tooltip=[dimension,"文档数"]
+    ).add_params(pick).properties(height=205)
+    event = st.altair_chart(chart,key="library_"+dimension,on_select="rerun",use_container_width=True)
+    selection = event.selection.get("category",[])
+    if selection:
+        values = [entry[dimension] for entry in selection if dimension in entry]
+        if values:
+            rows = [row for row in rows if row[dimension] in values]
+    st.caption(f"点击扇区筛选下表，双击图面恢复全部。目前显示 {len(rows)} 份文档。")
     st.dataframe(rows, use_container_width=True, hide_index=True)
 
+
+@st.cache_data
+def library_art():
+    return base64.b64encode((Path(__file__).parent / "assets" / "handbook.webp").read_bytes()).decode("ascii")
+
+
+if page in ("教务问答","我的知识库","文档管理"):
+    st.markdown(f"""<style>.workspace-head {{
+        background:linear-gradient(90deg,rgba(18,52,40,.98) 0%,rgba(18,52,40,.91) 45%,rgba(18,52,40,.12) 80%),
+        url(data:image/webp;base64,{library_art()}) center / cover; min-height:108px; padding:20px 26px;}}
+        .workspace-head h1,.workspace-head p {{color:#fff5d9!important}}
+        .workspace-head .local-status {{background:#faf4db;color:#214c3d}}</style>""",unsafe_allow_html=True)
 
 st.markdown(
     f"""<div class="workspace-head">
@@ -930,6 +994,7 @@ st.markdown(
 )
 
 if page == "工作台":
+    campus_cover(compact=True)
     if st.session_state.pop("password_changed_notice", False):
         st.success("密码已修改，请妥善保管新密码。")
     try:
@@ -948,8 +1013,8 @@ if page == "工作台":
     overview[3].metric("进行中活动", active_activities)
 
     st.markdown("<div class='section-kicker'>常用功能</div>", unsafe_allow_html=True)
-    if st.button("打开规镜 AI", key="quick_rulelens"):
-        open_page("规镜 AI")
+    if st.button("打开智行办事", key="quick_rulelens"):
+        open_page("智行办事")
     all_quick_items = [
         ("教务问答", "查制度、问流程，直接查看结论和原文依据。", "去问一个问题", ""),
         ("办事向导", "把办事条件、材料和步骤整理成清单。", "生成办理清单", ""),
@@ -960,7 +1025,7 @@ if page == "工作台":
     favorites = workbench_settings.get("favorites", [])
     quick_items = (
         [item for item in all_quick_items if item[0] in favorites]
-        if favorites else all_quick_items[:4]
+        if favorites else [item for item in all_quick_items if item[0] != "校园社区"]
     )
     quick_cols = st.columns(min(4, len(quick_items)))
     for index, (target, copy, button_text, subpage) in enumerate(quick_items):
@@ -1009,16 +1074,11 @@ if page == "工作台":
             open_page("校园服务", "我的课表")
 
 if page == "教务问答":
-    st.markdown(
-        "<div class='usage-note'><strong>怎么用：</strong>直接输入想问的事情，回答会按结论和要点排列，"
-        "并附上可查看的原文。接着问“那需要什么材料？”也可以。历史问答在中间单独滚动，"
-        "最新回答在最上方，下方输入框保持可见。</div>",
-        unsafe_allow_html=True,
-    )
     if st.session_state.get("rerank_notice"):
         st.warning(st.session_state.pop("rerank_notice"))
     if st.session_state.get("generation_notice"):
-        st.warning(st.session_state.pop("generation_notice"))
+        st.session_state.pop("generation_notice")
+        st.caption("本次回答直接整理制度原文。可以在侧栏切换本地模型后重试。")
     records = list(reversed(rag.get_qa_records(user, limit=30)))
     with st.container(height=520, border=False):
         if not records:
@@ -1040,6 +1100,8 @@ if page == "教务问答":
                     f"<div class='answer-text'>{html.escape(plain_answer(record['answer']))}</div>",
                     unsafe_allow_html=True,
                 )
+                if record["id"] == records[-1]["id"]:
+                    question_tools(resolved,user,open_page,record["sources"])
                 show_sources(record["sources"], int(record["id"]))
                 st.divider()
                 show_answer_meta(record)
@@ -1055,6 +1117,7 @@ if page == "教务问答":
                     retrieval_mode=retrieval_mode,
                     use_rerank=use_rerank,
                     history=[{"question": item["question"]} for item in records[-2:]],
+                    qa_api=qa_api,
                 )
             if result.get("rerank_notice"):
                 st.session_state.rerank_notice = result["rerank_notice"]
@@ -1073,10 +1136,10 @@ if page == "办事向导":
     )
     with st.form("transaction_guide_form"):
         guide_topic = st.text_input(
-            "要办理什么事？", placeholder="例如：缓考怎么办理", max_chars=500
+            "要办理什么事？", value=st.session_state.get("guide_prefill",""), placeholder="例如：缓考怎么办理", max_chars=500
         )
         guide_submitted = st.form_submit_button("生成办理向导", type="primary")
-    if guide_submitted:
+    if guide_submitted or st.session_state.pop("auto_build_guide",False):
         try:
             with st.spinner("正在查找制度并整理办理信息……"):
                 st.session_state.guide_result = rag.build_transaction_guide(
@@ -2209,13 +2272,14 @@ if user["role"] == "admin":
                         )
                         st.write("3. 读取内容并整理成可搜索的资料")
                         count = rag.index_document(
-                            user, target_group, filename, use_ocr=enable_ocr
+                            user, target_group, filename, use_ocr=enable_ocr, allow_keyword_fallback=True
                         )
+                        detail = f"{count} 个切片" if count >= 0 else f"{-count} 个切片可关键词检索，待补向量"
                         task_status.update(
-                            label=f"{filename}：完成，写入 {count} 个切片",
+                            label=f"{filename} · {detail}",
                             state="complete",
                         )
-                    task_rows.append({"文件": filename, "状态": "完成", "详情": f"{count} 个切片"})
+                    task_rows.append({"文件": filename, "状态": "完成" if count >= 0 else "可搜索", "详情": detail})
                 except Exception as exc:
                     task_rows.append({"文件": name, "状态": "失败", "详情": str(exc)})
                     failed_items.append(item)
@@ -2228,7 +2292,7 @@ if user["role"] == "admin":
             "某一份失败不会影响其他文件；处理好失败原因后，点击“仅重试失败文件”即可。"
             "失败文件只在这次打开页面期间保留，重启程序后需要重新选择。"
         )
-        if st.button("保存并逐篇向量化", type="primary"):
+        if st.button("导入文档", type="primary"):
             ready_uploads = [
                 upload for upload in (uploads or []) if upload.name not in blocked_names
             ]
@@ -2459,5 +2523,5 @@ if user["role"] == "admin":
             st.info("暂无审计记录。")
 
 
-if page == "规镜 AI":
+if page == "智行办事":
     show_rulelens(user)

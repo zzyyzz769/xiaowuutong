@@ -29,7 +29,8 @@ ollama list | findstr /i /c:"qwen2.5:7b" >nul
 if errorlevel 1 (
     ollama list | findstr /i /c:"qwen2.5:3b" >nul
     if errorlevel 1 goto :models_failed
-    echo Select qwen2.5:3b in the sidebar after launch.
+    set "CAMPUS_LLM_MODEL=qwen2.5:3b"
+    echo Using installed model qwen2.5:3b.
 )
 echo Opening http://127.0.0.1:8501
 "%VENV_PY%" -m streamlit run app.py --server.address 127.0.0.1 --server.port 8501 --server.headless false

@@ -1,0 +1,44 @@
+<!doctype html><html lang="zh"><meta charset="utf-8">
+<style>
+body{margin:0;background:radial-gradient(ellipse at 25% 70%,#215856,#14293c 82%);color:#effaf4;border-radius:18px;font:12px "Microsoft YaHei",sans-serif}
+canvas{display:block;width:100%;height:310px;touch-action:none;cursor:grab}
+#info{text-align:center;color:#c4dfda;height:20px}#legend{display:flex;justify-content:center;flex-wrap:wrap;gap:5px 13px;padding:8px 0}
+</style>
+<div id="legend"></div><canvas aria-label="三维散点图，使用方向键旋转" tabindex="0"></canvas><div id="info" aria-live="polite"></div>
+<script>
+const points=__POINTS__,colors=['#96b5cd','#599afa','#59efc6','#ff906c','#ffda71'],
+ labels=['均未符合','始终符合','新增符合','失去资格','待核实'],
+ c=document.querySelector('canvas'),ctx=c.getContext('2d'),info=document.getElementById('info');
+document.getElementById('legend').innerHTML=labels.map((l,i)=>'<span><b style="color:'+colors[i]+'">● </b>'+l+'</span>').join('');
+let yaw=-.58,pitch=.38,drag=null,w,scale,dots=[];
+function proj(x,y,z){
+ const a=Math.cos(yaw)*x+Math.sin(yaw)*z,b=Math.cos(yaw)*z-Math.sin(yaw)*x;
+ const depth=b*Math.cos(pitch)-y*Math.sin(pitch),s=scale*7/(7-depth);
+ return [w/2+a*s,149-(y*Math.cos(pitch)+b*Math.sin(pitch))*s,depth];
+}
+function draw(){
+ w=c.clientWidth;scale=Math.min(w/4.25,91);
+ const d=Math.min(devicePixelRatio||1,2);c.width=w*d;c.height=310*d;ctx.scale(d,d);
+ function line(a,b){ctx.beginPath();ctx.moveTo(...proj(...a));ctx.lineTo(...proj(...b));ctx.stroke()}
+ ctx.strokeStyle='#abcfda40';
+ for(let i=-1;i<=1;i+=.25){line([i,-1,-1],[i,-1,1]);line([-1,-1,i],[1,-1,i]);line([-1,i,-1],[1,i,-1])}
+ line([-1,-1,1],[-1,1,1]);line([-1,-1,-1],[-1,1,-1]);line([1,-1,-1],[1,1,-1]);
+ dots=points.map(p=>[...proj(p[1]/50-1,p[2]-3,p[3]/50-1),p]).sort((a,b)=>a[2]-b[2]);
+ for(const [x,y,z,p] of dots){ctx.globalAlpha=p[4]===0?.25:.94;ctx.fillStyle=colors[p[4]];ctx.beginPath();ctx.arc(x,y,(p[4]===0?1.8:3.2)*(1+z*.17),0,Math.PI*2);ctx.fill()}
+ ctx.globalAlpha=1;ctx.fillStyle='#edf9f7';ctx.font='12px sans-serif';ctx.textAlign='center';
+ function label(t,a){let [x,y]=proj(...a);ctx.fillText(t,Math.max(55,Math.min(w-55,x)),Math.max(14,Math.min(302,y)))}
+ label('专业排名 0–100%', [0,-1.24,1]);label('德育排名 0–100%',[1,-1.24,0]);label('绩点 2–4',[-1,1.14,1]);
+ info.textContent='拖动旋转 · 双击复位';
+}
+c.onpointerdown=e=>{drag=[e.clientX,e.clientY];c.setPointerCapture(e.pointerId)};
+c.onpointerup=c.onpointercancel=()=>drag=null;
+c.onpointermove=e=>{
+ if(drag){yaw+=(e.clientX-drag[0])*.011;pitch=Math.max(-1,Math.min(1,pitch+(e.clientY-drag[1])*.008));drag=[e.clientX,e.clientY];draw();return}
+ let min=10,near;
+ for(const [x,y,z,p] of dots){const d=Math.hypot(e.offsetX-x,e.offsetY-y);if(d<min){min=d;near=p}}
+ info.textContent=near?'#'+near[0]+' · 专业前 '+near[1]+'% · 绩点 '+near[2]+' · 德育前 '+near[3]+'% · '+labels[near[4]]:'悬停查看学生数据';
+};
+c.ondblclick=()=>{yaw=-.58;pitch=.38;draw()};
+c.onkeydown=e=>{if(e.key.startsWith('Arrow')){e.preventDefault();yaw+=e.key==='ArrowRight'?.1:e.key==='ArrowLeft'?-.1:0;pitch+=e.key==='ArrowUp'?.06:e.key==='ArrowDown'?-.06:0;draw()}};
+new ResizeObserver(draw).observe(c);draw();
+</script></html>

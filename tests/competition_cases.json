@@ -1,0 +1,67 @@
+[
+  {
+    "name": "相等边界",
+    "source": "绩点不低于3.5。",
+    "expected": "pass",
+    "profile": {
+      "gpa": 3.5
+    }
+  },
+  {
+    "name": "未达门槛",
+    "source": "绩点不低于3.5。",
+    "expected": "fail",
+    "profile": {
+      "gpa": 3.49
+    }
+  },
+  {
+    "name": "缺项",
+    "source": "学分至少40。",
+    "expected": "unknown",
+    "profile": {}
+  },
+  {
+    "name": "且连接双条件",
+    "source": "绩点不低于3.5且学分至少40。",
+    "expected": "pass",
+    "profile": {
+      "gpa": 3.5,
+      "credits": 40
+    }
+  },
+  {
+    "name": "双条件中一项未达标",
+    "source": "绩点不低于3.5且学分至少40。",
+    "expected": "fail",
+    "profile": {
+      "gpa": 3.5,
+      "credits": 39
+    }
+  },
+  {
+    "name": "面试条件",
+    "source": "绩点不低于3.5，须通过学院面试。",
+    "expected": "unknown",
+    "profile": {
+      "gpa": 3.6
+    }
+  },
+  {
+    "name": "范围限制",
+    "source": "仅限大二学生，绩点不低于3.5。",
+    "expected": "unknown",
+    "profile": {
+      "gpa": 3.6
+    }
+  },
+  {
+    "name": "二选一",
+    "source": "绩点不低于3.5或学分至少40。",
+    "expected": "unknown",
+    "profile": {
+      "gpa": 3.6,
+      "credits": 45
+    }
+  }
+]

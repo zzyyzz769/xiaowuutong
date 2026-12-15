@@ -4,6 +4,8 @@ from pathlib import Path
 import base64
 import hashlib
 import html
+import json
+import urllib.request
 import altair as alt
 import pandas as pd
 import os
@@ -14,6 +16,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from rulelens_ui import show_rulelens, question_tools
+from growth_ui import highlights, show_growth
 
 from rag_core import GROUPS, ROLE_ACCESS, ROLE_NAMES, CampusRAG
 
@@ -391,6 +394,17 @@ st.markdown(
 )
 
 
+@st.cache_data
+def visual_assets(name):
+    path = Path(__file__).parent / "assets" / name
+    if name.endswith(".css"):
+        return path.read_text(encoding="utf-8")
+    return base64.b64encode(path.read_bytes()).decode("ascii")
+
+
+st.markdown("<style>" + visual_assets("campus.css") + "</style>", unsafe_allow_html=True)
+
+
 @st.cache_resource
 def get_rag(llm_model: str, embedding_model: str, base_url: str) -> CampusRAG:
     return CampusRAG(
@@ -404,6 +418,21 @@ def role_text(role: str) -> str:
     return ROLE_NAMES.get(role, role)
 
 
+@st.cache_data(ttl=60)
+def default_local_model():
+    models = ["qwen2.5:7b", "qwen2.5:3b", "qwen:1.8b"]
+    preferred = os.getenv("CAMPUS_LLM_MODEL")
+    if preferred in models:
+        return preferred
+    try:
+        local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with local.open("http://127.0.0.1:11434/api/tags", timeout=1.5) as response:
+            installed = {entry["name"] for entry in json.load(response)["models"]}
+        return next((name for name in models if name in installed), models[0])
+    except (OSError, ValueError, KeyError, TypeError):
+        return models[0]
+
+
 def on_model_change() -> None:
     """切换生成模型时移除旧组件状态，避免历史消息与原文预览交叉更新。"""
     st.session_state.pop("preview", None)
@@ -413,6 +442,20 @@ def on_model_change() -> None:
 def plain_answer(text: str) -> str:
     """历史消息使用稳定纯文本渲染，保留结构但移除 Markdown 标记。"""
     return rag.clean_answer(text).replace("**", "").strip()
+
+
+def count_filter(values, label, key):
+    counts = pd.Series(values).value_counts().rename_axis(label).reset_index(name="数量")
+    selection = alt.selection_point(name="items", fields=[label])
+    chart = alt.Chart(counts).mark_bar(cornerRadiusEnd=5).encode(
+        x=alt.X("数量:Q", axis=alt.Axis(tickMinStep=1)),
+        y=alt.Y(f"{label}:N", sort="-x", title=None),
+        color=alt.condition(selection, alt.value("#477963"), alt.value("#d1d8cf")),
+        tooltip=[f"{label}:N", "数量:Q"]
+    ).add_params(selection).properties(height=max(64, 23*len(counts)))
+    event = st.altair_chart(chart, key=key, on_select="rerun", use_container_width=True)
+    st.caption("点击横条筛选下方明细，双击恢复全部。")
+    return {entry[label] for entry in event.selection.get("items", []) if label in entry}
 
 
 def render_weekly_schedule(
@@ -539,19 +582,14 @@ def highlight_document(text: str, snippet: str) -> str:
 
 
 # 登录只使用默认模型配置；登录后可在侧边栏调整。
-rag = get_rag("qwen2.5:7b", "bge-m3", "http://localhost:11434")
+rag = get_rag(default_local_model(), "bge-m3", "http://127.0.0.1:11434")
 if "user" not in st.session_state:
     st.session_state.user = None
 
-@st.cache_data
-def campus_art():
-    return base64.b64encode((Path(__file__).parent / "assets" / "campus.webp").read_bytes()).decode("ascii")
-
-
-def campus_cover(compact=False):
-    height = "155px" if compact else "clamp(190px,36vw,410px)"
+def campus_cover():
+    height = "clamp(190px,36vw,410px)"
     st.markdown(f"""<div style="border-radius:18px;overflow:hidden;background:#153f50">
-      <div role="img" aria-label="树荫下的校园图书馆插画" style="height:{height};background:url(data:image/webp;base64,{campus_art()}) center 55% / cover"></div>
+      <div role="img" aria-label="学生在校园服务站咨询办事的立体插画" style="height:{height};background:url(data:image/webp;base64,{visual_assets('studio.webp')}) center 57% / cover"></div>
       <div style="padding:15px 22px;color:#ffefd2;font-size:1.5rem;font-weight:650">校务通 · 智行</div>
     </div>""", unsafe_allow_html=True)
 
@@ -574,7 +612,7 @@ if not st.session_state.user:
             with st.form("login_form"):
                 username = st.text_input("用户名", placeholder="请输入用户名")
                 password = st.text_input("密码", type="password", placeholder="请输入密码")
-                submitted = st.form_submit_button("登录", type="primary", use_container_width=True)
+                submitted = st.form_submit_button("登录", type="primary", width="stretch")
             if submitted:
                 try:
                     authenticated = rag.authenticate(username, password)
@@ -626,12 +664,15 @@ if user.get("must_change_password"):
 
 nav_groups = {
     "智能校务": ["工作台", "教务问答", "办事向导"],
+    "成长与机会": (["我的成长档案"] if user["role"] == "student" else []) +
+                  ["机会雷达", "协同申办", "制度图谱"],
     "校园工具": ["消息中心", "校园服务", "校园社区"],
     "知识管理": ["我的知识库", "知识治理", "评测中心", "版本对比"],
     "运营管理": ["数据看板"],
 }
 nav_groups["智能校务"].append("智行办事")
 if user["role"] == "admin":
+    nav_groups["成长与机会"] += ["政策实验室", "智能体评测"]
     nav_groups["运营管理"] += ["文档管理", "自动诊断", "审计日志", "系统维护"]
 
 # 页面按钮在侧栏控件之后执行，因此先暂存目标，在下一次脚本运行、控件创建前应用。
@@ -655,6 +696,12 @@ def open_page(target: str, subpage: str = "") -> None:
 
 
 page_descriptions = {
+    "我的成长档案": "记录成绩、经历和目标，观察自己的变化。",
+    "机会雷达": "哪些机会适合你？试着移动滑块，看看离目标还差多少。",
+    "协同申办": "说出想办的事，核对材料和申请表，再由你确认提交。",
+    "制度图谱": "跟着连线查看业务条件、共用材料和审批部门。",
+    "政策实验室": "在同一批模拟学生中，观察门槛变化对机会分布和预算的影响。",
+    "智能体评测": "用标注样例逐项核验资格、材料和申办结果。",
     "智行办事": "检查制度条款、模拟版本影响，并办理已发布的制度业务。",
     "工作台": "常用入口、今日安排和最近动态，一眼找到下一步要做的事。",
     "消息中心": "集中查看私信、评论回复、活动报名和内容审核结果。",
@@ -704,7 +751,7 @@ with st.sidebar:
     if user["role"] == "admin":
         with st.expander("问答 API"):
             if st.checkbox("本次登录使用外部模型"):
-                st.caption("问题和本次命中的制度摘录会发送到你填写的服务地址。")
+                st.caption("问答发送问题和命中摘录。启用模型编译时发送制度正文，知识治理可单独选择发送摘要用的原文。")
                 endpoint = st.text_input("兼容接口地址",placeholder="https://服务域名/v1").strip()
                 model_id = st.text_input("模型或接入点 ID").strip()
                 secret = st.text_input("API 密钥",type="password").strip()
@@ -713,10 +760,12 @@ with st.sidebar:
                 else:
                     st.caption("填写完整的 HTTPS 地址、模型和密钥后启用。")
     with st.expander("本地模型设置"):
+        model_options = ["qwen2.5:7b", "qwen2.5:3b", "qwen:1.8b"]
         llm_model = st.selectbox(
             "本地回答模型",
-            ["qwen2.5:7b", "qwen2.5:3b", "qwen:1.8b"],
-            index=1 if os.getenv("CAMPUS_LLM_MODEL") == "qwen2.5:3b" else 0,
+            model_options,
+            index=model_options.index(default_local_model()),
+            key="local_answer_model",
             on_change=on_model_change,
         )
         if llm_model == "qwen2.5:7b":
@@ -726,7 +775,7 @@ with st.sidebar:
         else:
             st.caption("仅作旧版兼容，更容易重复或漏答，不建议日常使用。")
         embedding_model = st.text_input("嵌入模型", value="bge-m3")
-        base_url = st.text_input("Ollama 地址", value="http://localhost:11434")
+        base_url = st.text_input("Ollama 地址", value="http://127.0.0.1:11434")
         st.caption("更换嵌入模型后，需要重新向量化全部现有文档。")
         rag = get_rag(llm_model, embedding_model, base_url)
 
@@ -973,28 +1022,25 @@ def render_documents() -> None:
     st.dataframe(rows, use_container_width=True, hide_index=True)
 
 
-@st.cache_data
-def library_art():
-    return base64.b64encode((Path(__file__).parent / "assets" / "handbook.webp").read_bytes()).decode("ascii")
-
-
-if page in ("教务问答","我的知识库","文档管理"):
-    st.markdown(f"""<style>.workspace-head {{
-        background:linear-gradient(90deg,rgba(18,52,40,.98) 0%,rgba(18,52,40,.91) 45%,rgba(18,52,40,.12) 80%),
-        url(data:image/webp;base64,{library_art()}) center / cover; min-height:108px; padding:20px 26px;}}
-        .workspace-head h1,.workspace-head p {{color:#fff5d9!important}}
-        .workspace-head .local-status {{background:#faf4db;color:#214c3d}}</style>""",unsafe_allow_html=True)
-
+section_style, illustration = {
+    "成长与机会": ("life", "studio.webp"),
+    "智能校务": ("study", "studio.webp"),
+    "校园工具": ("life", "campus.webp"),
+    "知识管理": ("archive", "handbook.webp"),
+    "运营管理": ("operations", "handbook.webp"),
+}[nav_group]
 st.markdown(
-    f"""<div class="workspace-head">
-    <div><h1>{html.escape(page)}</h1><p>{html.escape(page_descriptions.get(page, ''))}</p></div>
-    <div class="local-status">本地运行 · {html.escape(role_text(user['role']))}</div>
+    f"""<div class="atlas-head {section_style}"><div class="atlas-copy">
+    <div class="atlas-meta">{nav_group}　/　本地工作台 · {html.escape(role_text(user['role']))}</div>
+    <h1>{html.escape(page)}</h1><p>{html.escape(page_descriptions.get(page, ''))}</p></div>
+    <div class="atlas-art" aria-hidden="true" style="background-image:url(data:image/webp;base64,{visual_assets(illustration)})"></div>
     </div>""",
     unsafe_allow_html=True,
 )
 
-if page == "工作台":
-    campus_cover(compact=True)
+if page in nav_groups["成长与机会"]:
+    show_growth(page, user, open_page, rag)
+elif page == "工作台":
     if st.session_state.pop("password_changed_notice", False):
         st.success("密码已修改，请妥善保管新密码。")
     try:
@@ -1011,6 +1057,7 @@ if page == "工作台":
     overview[1].metric("今日问答", stats.get("today_qa", 0))
     overview[2].metric("今日课程", len(today_courses))
     overview[3].metric("进行中活动", active_activities)
+    highlights(user, open_page)
 
     st.markdown("<div class='section-kicker'>常用功能</div>", unsafe_allow_html=True)
     if st.button("打开智行办事", key="quick_rulelens"):
@@ -1077,9 +1124,9 @@ if page == "教务问答":
     if st.session_state.get("rerank_notice"):
         st.warning(st.session_state.pop("rerank_notice"))
     if st.session_state.get("generation_notice"):
-        st.session_state.pop("generation_notice")
-        st.caption("本次回答直接整理制度原文。可以在侧栏切换本地模型后重试。")
+        st.caption(st.session_state.pop("generation_notice"))
     records = list(reversed(rag.get_qa_records(user, limit=30)))
+    retry = False
     with st.container(height=520, border=False):
         if not records:
             st.info("请输入问题开始咨询。系统只会检索当前角色有权访问的知识库。")
@@ -1101,12 +1148,18 @@ if page == "教务问答":
                     unsafe_allow_html=True,
                 )
                 if record["id"] == records[-1]["id"]:
+                    retry = st.button("重新回答", key=f"qa_retry_{record['id']}",
+                                      help="按当前模型和知识库重新作答，保留上次结果以便对照。")
                     question_tools(resolved,user,open_page,record["sources"])
                 show_sources(record["sources"], int(record["id"]))
                 st.divider()
                 show_answer_meta(record)
 
     question = st.chat_input("请输入要查询的教务制度、办理条件或流程")
+    history = records
+    if retry:
+        question = records[-1]["question"]
+        history = records[:-1]
     if question:
         try:
             with st.spinner("正在权限范围内检索并生成回答……"):
@@ -1116,7 +1169,7 @@ if page == "教务问答":
                     top_k=top_k,
                     retrieval_mode=retrieval_mode,
                     use_rerank=use_rerank,
-                    history=[{"question": item["question"]} for item in records[-2:]],
+                    history=[{"question": item["question"], "resolved_question": item.get("resolved_question")} for item in history[-2:]],
                     qa_api=qa_api,
                 )
             if result.get("rerank_notice"):
@@ -1195,6 +1248,8 @@ if page == "办事向导":
                 if not st.session_state.get(f"guide_material_{guide_key}_{index}", False):
                     missing_materials += 1
             if material_items:
+                ready = len(material_items) - missing_materials
+                st.progress(ready / len(material_items), text=f"材料准备进度　{ready} / {len(material_items)}")
                 if missing_materials:
                     st.warning(f"还有 {missing_materials} 项材料未勾选，请核对是否已准备。")
                 else:
@@ -1230,6 +1285,10 @@ if page == "消息中心":
         st.rerun()
     if not notifications:
         st.info("暂时没有消息。收到私信、评论回复或审核结果后会在这里显示。")
+    elif len(notifications) > 1:
+        kinds = count_filter([n["kind"] for n in notifications], "消息类型", "message_kinds")
+        if kinds:
+            notifications = [n for n in notifications if n["kind"] in kinds]
     for notice in notifications:
         is_unread = not notice.get("read_at")
         with st.container(border=True):
@@ -1946,12 +2005,13 @@ if page == "知识治理":
                 "分析扫描版 PDF 时识别页面文字", key="governance_ocr",
                 help="仅文字过少的 PDF 页面需要开启，处理时间会更长。",
             )
+            governance_api = qa_api if qa_api and st.checkbox("使用问答 API 摘要此文档", help="会发送用于摘要的制度原文。") else None
             if st.button("分析或重新分析这份文档", type="primary"):
                 try:
-                    with st.spinner("本地模型正在写摘要，同时检查全文日期和新旧规定……"):
+                    with st.spinner("正在整理摘要、定位日期并核对新旧规定……"):
                         rag.analyze_document_governance(
                             user, governance_doc["group"], governance_doc["filename"],
-                            use_ocr=governance_ocr,
+                            use_ocr=governance_ocr, api=governance_api,
                         )
                     st.success("分析完成，结果已保存在本机。")
                     st.rerun()
@@ -1976,6 +2036,14 @@ if page == "知识治理":
             st.markdown("**文中识别到的时间**")
             dates = governance.get("detected_dates", [])
             if dates:
+                indexed = [dict(item, 页码=int(item["page"])) for item in dates if str(item.get("page","")).isdigit()]
+                if indexed:
+                    timeline = alt.Chart(pd.DataFrame(indexed)).mark_circle(color="#876491", size=95).encode(
+                        x=alt.X("页码:Q", title="原文页码", axis=alt.Axis(tickMinStep=1)),
+                        y=alt.Y("date:N", title="日期或时限", sort=None),
+                        tooltip=["页码:Q",alt.Tooltip("date:N",title="日期或时限"),alt.Tooltip("context:N",title="原文")])
+                    st.altair_chart(timeline.interactive(bind_y=False), use_container_width=True)
+                    st.caption("悬停定位日期所在页，横向缩放可查看相邻条款。")
                 st.dataframe([
                     {
                         "时间": item["date"], "所在页": item.get("page") or "全文",
@@ -2013,7 +2081,8 @@ if page == "数据看板":
         "看板不显示其他用户名；普通账户只能看到自己的汇总，管理员才能看到全校汇总。"
     )
     dashboard_days = st.selectbox("统计范围", [7, 30, 90], index=1, format_func=lambda value: f"最近 {value} 天")
-    if st.button("刷新看板") or "dashboard_data" not in st.session_state:
+    if st.button("刷新看板") or st.session_state.get("dashboard_data", {}).get("days") != dashboard_days:
+        st.session_state.pop("dashboard_data", None)
         try:
             st.session_state.dashboard_data = rag.get_operations_dashboard(user, dashboard_days)
         except Exception as exc:
@@ -2054,7 +2123,14 @@ if page == "数据看板":
             else:
                 st.success("所选时间范围内没有无资料问题。")
         st.markdown("**每天提问数量**")
-        st.bar_chart(dashboard["daily_counts"], x="date", y="count")
+        activity = pd.DataFrame(dashboard["daily_counts"])
+        if not activity.empty:
+            trend = alt.Chart(activity).encode(
+                x=alt.X("date:T", title="日期"), y=alt.Y("count:Q", title="提问数"),
+                tooltip=[alt.Tooltip("date:T", title="日期", format="%Y-%m-%d"), alt.Tooltip("count:Q", title="提问数")])
+            st.altair_chart((trend.mark_area(color="#94bca1", opacity=.4)
+                             + trend.mark_line(point=True, color="#226448")).interactive(bind_y=False),
+                            use_container_width=True)
         with st.expander("查看一天中的提问时间分布"):
             st.bar_chart(dashboard["hourly_counts"], x="hour", y="count")
         st.markdown("**最常被引用的来源**")
@@ -2143,6 +2219,19 @@ if page == "评测中心":
             "耗时（ms）": item["latency_ms"],
             "异常": item["error"],
         } for item in evaluation["details"]]
+        if detail_rows:
+            results = pd.DataFrame(detail_rows)
+            results["用例"] = range(1, len(results)+1)
+            highlight = alt.selection_point(name="selected_cases", fields=["用例"], on="click")
+            chart = alt.Chart(results).mark_circle(size=95).encode(
+                x=alt.X("用例:Q",axis=alt.Axis(tickMinStep=1)), y=alt.Y("耗时（ms）:Q"),
+                color=alt.condition(highlight, alt.value("#845d91"), alt.value("#c9c2c9")),
+                tooltip=["用例:Q","问题:N","耗时（ms）:Q","命中排名:N"]).add_params(highlight)
+            event = st.altair_chart(chart, key=f"eval_plot_{evaluation['run_id']}", on_select="rerun", use_container_width=True)
+            selected_cases = {entry["用例"] for entry in event.selection.get("selected_cases", []) if "用例" in entry}
+            if selected_cases:
+                detail_rows = [row for i, row in enumerate(detail_rows,1) if i in selected_cases]
+            st.caption("点击圆点查看该问题的检索明细，双击图面恢复全部。")
         st.dataframe(detail_rows, use_container_width=True, hide_index=True)
 
     previous_runs = rag.get_evaluation_runs(user, limit=20)
@@ -2479,7 +2568,9 @@ if user["role"] == "admin":
             cols[0].metric("通过", passed)
             cols[1].metric("失败", failed)
             cols[2].metric("跳过", skipped)
-            st.dataframe(checks, use_container_width=True, hide_index=True)
+            states = count_filter([item["结果"] for item in checks], "检查结果", "diagnosis_states")
+            st.dataframe([item for item in checks if not states or item["结果"] in states],
+                         use_container_width=True, hide_index=True)
             if failed:
                 st.error("存在失败项，请根据说明检查权限或索引。")
             else:
@@ -2524,4 +2615,4 @@ if user["role"] == "admin":
 
 
 if page == "智行办事":
-    show_rulelens(user)
+    show_rulelens(user, qa_api)

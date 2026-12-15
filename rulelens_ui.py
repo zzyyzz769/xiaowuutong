@@ -6,7 +6,7 @@ import re
 
 import streamlit as st
 
-from rulelens_engine import FIELDS, BOUNDS, compile_local, evaluate, simulate
+from rulelens_engine import FIELDS, BOUNDS, OPS, compare, compile_local, evaluate, simulate
 import altair as alt
 import pandas as pd
 from copy import deepcopy
@@ -19,7 +19,7 @@ STATUS = {"pass": "符合条件", "fail": "不符合条件", "unknown": "资料�
 
 def show_table(rows):
     if rows:
-        st.dataframe(rows, hide_index=True, use_container_width=True)
+        st.dataframe(rows, hide_index=True, width="stretch")
     else:
         st.info("暂无记录。")
 
@@ -34,7 +34,7 @@ def question_tools(question, user, open_page, sources):
             bars = alt.Chart(evidence_data).mark_bar(cornerRadiusEnd=4,color="#aa693e").encode(
                 y=alt.Y("出处:N",sort=None,title=None),x=alt.X("匹配分:Q",scale=alt.Scale(domain=[0,100])),
                 tooltip=["出处","文件","匹配分"]).properties(height=max(72,24*len(sources)))
-            st.altair_chart(bars,use_container_width=True)
+            st.altair_chart(bars,width="stretch")
             st.caption("悬停查看文件与检索匹配分，下面可逐条核对原文。")
             selected_source = st.select_slider("沿引用编号查看原文",
                 options=list(range(len(sources))), format_func=lambda i: f"资料 {sources[i]['id']}") if len(sources)>1 else 0
@@ -69,6 +69,9 @@ def question_tools(question, user, open_page, sources):
         for row in result["rows"]:
             st.write(("✓ " if row["status"]=="pass" else "◇ ") + row["evidence"] + " · " + STATUS[row["status"]])
         st.write("准备材料", "、".join(policy["materials"]) or "请核对原文")
+        if selected and st.button("预填申请并核对材料"):
+            st.session_state["growth_choice"] = selected
+            open_page("协同申办")
         if selected and st.button("查看已发布业务"):
             st.session_state["requested_business"] = selected
             open_page("智行办事")
@@ -94,6 +97,9 @@ def campus_simulator(old, current):
     result = simulate(old,proposed,n,include_students=True)
     for col, (key,label) in zip(st.columns(4), (("old","旧版符合"),("new","试算符合"),("gained","新增符合"),("lost","失去资格"))):
         col.metric(label,result[key])
+    from policy_lab import show_impact
+    show_impact(result)
+    st.markdown("#### 按年级核对学生明细")
     data = pd.DataFrame(result["students"])
     grade = st.selectbox("图中显示的年级", ["全校",1,2,3,4])
     subset = data if grade=="全校" else data[data["年级"]==grade]
@@ -103,12 +109,35 @@ def campus_simulator(old, current):
         color=alt.Color("资格变化:N",scale=alt.Scale(domain=["新增符合","失去资格","始终符合","均未符合","待核实"],
             range=["#00866e","#d85844","#3270b5","#a9b4c3","#b78122"])),
         tooltip=["编号","年级","绩点","排名百分比","资格变化"])
-    st.altair_chart(chart.interactive(),use_container_width=True)
+    st.altair_chart(chart.interactive(),width="stretch")
     st.caption(f"全校共 {n} 名合成学生，{result['unknown']} 人待核实。图中显示 {len(subset)} 人。")
     show_table([{"年级":year,"样本":g["n"],"旧版符合":g["old"],"试算符合":g["new"]} for year,g in sorted(result["groups"].items())])
 
 
-def show_rulelens(user):
+def explore_rule(policy):
+    rules = policy["rules"]
+    if not rules:
+        return
+    st.markdown("#### 条款试算尺")
+    index = st.selectbox("选择要核对的条款", range(len(rules)), format_func=lambda i:
+                         f"{i+1} · {FIELDS[rules[i]['field']]}{OPS[rules[i]['op']]}{float(rules[i]['value']):g}")
+    rule = rules[index]
+    field = rule["field"]
+    limit = float(rule["value"])
+    low, high = map(float, BOUNDS[field])
+    value = st.slider("模拟填写 · " + FIELDS[field], low, high, limit,
+                      step=.01 if field == "gpa" else 1., key=f"rule_ruler_{index}_{field}_{limit}")
+    marks = pd.DataFrame([{"位置": limit, "类型": "制度门槛"}, {"位置": value, "类型": "模拟填写"}])
+    axis = alt.Chart(marks).encode(x=alt.X("位置:Q", scale=alt.Scale(domain=[low, high]), title=FIELDS[field]))
+    limit_mark = axis.transform_filter(alt.datum.类型 == "制度门槛").mark_rule(color="#98662e", strokeDash=[4,3])
+    point = axis.transform_filter(alt.datum.类型 == "模拟填写").mark_circle(size=180, color="#266951").encode(
+        tooltip=["类型:N","位置:Q"])
+    st.altair_chart((limit_mark + point).properties(height=44), width="stretch")
+    verdict = "满足" if compare(value, rule["op"], limit) else "未满足"
+    st.caption(f"填写 {value:g}，{verdict}本条条件。原文为「{rule['evidence']}」。")
+
+
+def show_rulelens(user, api=None):
     role = {"counselor": "teacher"}.get(user["role"], user["role"])
     owner = user["username"]
     if st.session_state.get("rules_account") != (owner, role):
@@ -127,6 +156,9 @@ def show_rulelens(user):
     if role == "admin":
         pages = ["制度编译", "测试与修订", "版本沙盘", "审核发布", *pages, "制度审计"]
     requested = st.session_state.pop("requested_business", None)
+    tab = st.session_state.pop("requested_rules_tab", None)
+    if tab in pages:
+        st.session_state.rules_tab = tab
     if requested is not None:
         st.session_state.rules_tab = "业务目录"
         st.session_state.rules_selected = requested
@@ -152,19 +184,23 @@ def show_rulelens(user):
             source = st.text_area("制度正文", height=220, key="rules_source")
             st.session_state.rules_draft_title = title
             st.session_state.rules_draft_source = source
-            ai = st.checkbox("使用已配置的大模型编译")
+            ai = st.checkbox("使用已配置的大模型编译", help="未勾选时，直接从原文提取可执行规则。")
+            if ai and api:
+                st.caption(f"本次会把制度正文发送至侧栏配置的模型 {api['model']}。")
             if st.button("编译并检测", type="primary"):
-                result = run("compile", source=source, title=title, ai=ai)
-                if result.get("notice"):
-                    st.warning(result["notice"])
+                result = run("compile", source=source, title=title, ai=ai, model_config=api)
+                st.session_state.rules_compile_notice = result.get("notice")
                 current = result["policy"]
                 st.session_state.rules_current = current
             if current:
+                if st.session_state.get("rules_compile_notice"):
+                    st.info(st.session_state.rules_compile_notice)
                 st.subheader(current["title"])
                 st.caption("大模型编译" if current["mode"] == "ai" else "本地编译")
                 show_table([{"条件": FIELDS[r["field"]], "比较": r["op"],
                              "阈值": r["value"], "原文依据": r["evidence"]}
                             for r in current["rules"]])
+                explore_rule(current)
                 st.write("材料清单", "、".join(current["materials"]) or "无")
                 st.write("审批流程", " → ".join(current["steps"]) or "无")
                 with st.expander("查看自动生成的申请表"):
@@ -219,9 +255,11 @@ def show_rulelens(user):
                 with st.form("rules_publish"):
                     previous = st.selectbox("发布方式", [None, *published],
                         format_func=lambda i: "新建业务" if i is None else f"更新 {published[i]}（{i}）")
+                    due = st.date_input("申请截止日（可留空，更新时请重新指定）", value=None)
                     confirm = st.checkbox("我已核对规则、材料、审批流程和原文依据")
                     if st.form_submit_button("发布制度", disabled=bool(issues), type="primary"):
-                        result = run("publish", policy=current, confirm=confirm, previous_id=previous)
+                        result = run("publish", policy=current, confirm=confirm, previous_id=previous,
+                                     deadline=due.isoformat() if due else None)
                         st.success(f"制度已发布，编号 {result['id']}。")
         elif page == "业务目录":
             catalog = run("catalog")
@@ -238,19 +276,20 @@ def show_rulelens(user):
             selected = st.selectbox("选择业务", list(choices), key="rules_selected",
                                     format_func=lambda i: f"{choices[i]['title']}（{i}）")
             policy = choices[selected]["policy"]
+            st.caption("截止日 · " + (choices[selected]["due"] or "未设置"))
             with st.expander("查看制度原文和审批流程"):
                 st.write(policy["source"])
                 st.write(" → ".join(policy["steps"]))
             st.subheader("资格预审")
             st.caption("输入用于演示的数据。未知字段可以留空。")
-            labels = {"gpa": "绩点", "rank": "排名", "failed": "挂科", "credits": "学分", "grade": "年级",
-                      "income": "收入", "days": "提前"}
+            from growth import extract_fields
+            values = extract_fields(query)
             with st.form(f"rules_application_{selected}_{query}"):
                 fields = dict.fromkeys(rule["field"] for rule in policy["rules"])
                 profile = {}
                 for field in fields:
-                    match = re.search(rf"{labels[field]}\s*(?:为|是|[:：])?\s*(\d+(?:\.\d+)?)", query)
-                    profile[field] = st.number_input(FIELDS[field], value=float(match[1]) if match else None)
+                    found = values.get(field, set())
+                    profile[field] = st.number_input(FIELDS[field], value=next(iter(found)) if len(found)==1 else None)
                 materials = [m for m in policy["materials"] if st.checkbox(m)]
                 preview = st.form_submit_button("预审")
                 submit = role == "student" and st.form_submit_button("提交模拟申请", type="primary")
@@ -277,6 +316,12 @@ def show_rulelens(user):
                     if step:
                         st.write("当前审批节点", step)
                     st.write("材料清单", "、".join(json.loads(row["materials"])) or "无")
+                    if row.get("review"):
+                        note = json.loads(row["review"])
+                        st.caption("协同申办 · 已比对 " + ("、".join(note["已比较字段"]) or "材料名称") +
+                                   "。未核验真伪，原件需另行审核。")
+                    else:
+                        st.caption("自报材料清单，未经文件预审。")
                     expected = "teacher" if "辅导员" in step or "教师" in step else "admin"
                     if step and role == expected:
                         st.write({FIELDS.get(field, field): value

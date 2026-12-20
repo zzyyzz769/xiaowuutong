@@ -29,9 +29,13 @@ def step_for(field):
 def nearest_targets(policy, profile):
     """Find the nearest feasible value on each input grid under all AND constraints."""
     targets = {}
+    if policy.get("routes"):
+        outcome=evaluate(policy,profile)
+        if outcome["status"]!="fail":return targets
+        policy={**policy,"rules":[policy["rules"][i] for i in outcome["chosen"]["ids"]]}
     for field in dict.fromkeys(r["field"] for r in policy["rules"]):
         value = profile.get(field)
-        if value is None:
+        if value is None or field in {"prize","penalty","hardship"}:
             continue
         rules = [r for r in policy["rules"] if r["field"] == field]
         step = num(step_for(field))
@@ -105,6 +109,18 @@ def extract_fields(text):
                 values.setdefault(field, set()).add(float(value))
     if re.search("无挂科|没有挂科|没挂科", text):
         values.setdefault("failed", set()).add(0)
+    for n in re.findall("大([一二三四五])",text):
+        values.setdefault("grade",set()).add("零一二三四五".index(n))
+    for key,pat in (("penalty","处分"),("hardship","(?:家庭)?经济困难|困难生"),
+                    ("prize",r"省级(?:及以上|以上)?(?:竞赛)?一等奖")):
+        for m in re.finditer(pat,text):
+            prev=text[max(0,m.start()-9):m.start()]
+            if re.search("是否|假如|如果|要求|不确定",prev):continue
+            if not prev and key=="penalty":continue
+            if re.search(r"(?:未|不属于|不是|没有|无|没|非)(?:被认定为|获得|过|受过|获|有)?$",prev):
+                values.setdefault(key,set()).add(0)
+            elif key=="hardship" or re.search(r"有过?$|存在$|受过$|获(?:得)?(?:了)?$",prev):
+                values.setdefault(key,set()).add(1)
     return values
 
 
@@ -149,12 +165,15 @@ def search_agent(query, catalog, model=None):
     return sorted([r for r in catalog if scores[r["id"]]], key=lambda r: -scores[r["id"]])
 
 
-def form_agent(policy, profile, query, report):
+def form_agent(policy, profile, query, report, seed=None, origin="校务问答"):
     requested = extract_fields(query)
     draft = {}
     for field in dict.fromkeys(rule["field"] for rule in policy["rules"]):
         values = list(requested.get(field, []))
         source = "本次描述"
+        if not values and seed and seed.get(field) is not None:
+            values = [seed[field]]
+            source = origin
         if not values:
             values = report["readings"].get(field, [])
             source = "材料识别"
@@ -220,7 +239,7 @@ def benchmark(cases):
             raise ValueError(f"第 {i} 条用例格式错误。")
         start = perf_counter()
         policy = compile_local(case["source"], "评测")
-        single = dict(policy, rules=policy["rules"][:1], unresolved=[])
+        single = dict(policy, rules=policy["rules"][:1], unresolved=[],routes=[],gates=[])
         baseline = evaluate(single, case["profile"])["status"]
         actual = review_agent(policy, case["profile"], {"matches": {}, "readings": {}})["outcome"]["status"]
         rows.append({"用例": str(case.get("name", i)), "预期": STATUS[case["expected"]],

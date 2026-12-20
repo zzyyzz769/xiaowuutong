@@ -16,7 +16,12 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from rulelens_ui import show_rulelens, question_tools
-from growth_ui import highlights, show_growth
+import rulelens_service
+from growth_ui import show_growth
+import hub_ui
+from campus_motion import dock, track
+from campus_nav import (COMMUNITY, GROWTH, MAIN_COUNT, PARENT, RULES, SERVICES, label as nav_label,
+                        resolve, routes, sections)
 
 from rag_core import GROUPS, ROLE_ACCESS, ROLE_NAMES, CampusRAG
 
@@ -243,6 +248,16 @@ st.markdown(
         color: var(--campus-muted) !important; background: transparent !important;
         border: 0 !important; box-shadow: none !important;
     }
+    .stApp [data-testid="stMultiSelect"] [data-tag],
+    .stApp [data-testid="stMultiSelect"] [data-tag] *,
+    .stApp [data-testid="stMultiSelect"] [data-baseweb="tag"],
+    .stApp [data-testid="stMultiSelect"] [data-baseweb="tag"] *,
+    .stApp [data-testid="stMultiSelect"] [data-testid="stMultiSelectTag"],
+    .stApp [data-testid="stMultiSelect"] [data-testid="stMultiSelectTag"] * {
+        color: #fff !important; -webkit-text-fill-color: #fff !important;
+    }
+    .stApp [data-testid="stCaptionContainer"] p,
+    .stApp [data-testid="stCaptionContainer"] [data-testid="stMarkdownContainer"] p { color: #53655e !important; }
     input:focus, textarea:focus, select:focus, [contenteditable="true"]:focus,
     div[data-baseweb="select"] > div:focus-within,
     [data-testid="stTextInputRootElement"]:focus-within,
@@ -403,6 +418,7 @@ def visual_assets(name):
 
 
 st.markdown("<style>" + visual_assets("campus.css") + "</style>", unsafe_allow_html=True)
+st.markdown("<style>" + visual_assets("motion.css") + "</style>", unsafe_allow_html=True)
 
 
 @st.cache_resource
@@ -583,35 +599,51 @@ def highlight_document(text: str, snippet: str) -> str:
 
 # 登录只使用默认模型配置；登录后可在侧边栏调整。
 rag = get_rag(default_local_model(), "bge-m3", "http://127.0.0.1:11434")
+demo_mode=os.getenv("CAMPUS_ISOLATED_DEMO")=="1"
 if "user" not in st.session_state:
     st.session_state.user = None
 
+DEMO_USERS={"student":("学生","Workshop@123"),"counselor":("辅导员","Workshop@123"),"admin":("管理员","Admin@123")}
+
+
+def fill_demo(account):
+    if demo_mode and account in DEMO_USERS:
+        st.session_state.account_name=account
+        st.session_state.account_pass=DEMO_USERS[account][1]
+
 def campus_cover():
-    height = "clamp(190px,36vw,410px)"
-    st.markdown(f"""<div style="border-radius:18px;overflow:hidden;background:#153f50">
+    height = "clamp(165px,30vw,365px)"
+    st.markdown(f"""<div class="campus-cover">
       <div role="img" aria-label="学生在校园服务站咨询办事的立体插画" style="height:{height};background:url(data:image/webp;base64,{visual_assets('studio.webp')}) center 57% / cover"></div>
-      <div style="padding:15px 22px;color:#ffefd2;font-size:1.5rem;font-weight:650">校务通 · 智行</div>
+      <div class="welcome-copy"><b>校务通 · 智行</b>
+      <p>从第一堂想上的课，到和队友完成的第一件作品。</p></div>
     </div>""", unsafe_allow_html=True)
 
 
 if not st.session_state.user:
-    cover_column, login_column = st.columns([1.22, 1], gap="large")
+    cover_column, login_column = st.columns([1.22, 1], gap="large",vertical_alignment="center")
     with cover_column:
         campus_cover()
     with login_column:
         if st.session_state.get("login_notice"):
             st.info(st.session_state.pop("login_notice"))
-        with st.container(border=True):
+        with st.container(border=True,key="signin_card"):
             st.markdown(
                 "<div class='login-panel'><div class='login-kicker'>欢迎回来</div>"
                 "<h2>登录校务通</h2><div class='login-intro'>"
-                "登录后使用教务问答、办事清单和校园服务。不同身份只能查看自己权限范围内的资料。"
+                "说出你想做的事，找到合适的课程、队友和办事方式。"
                 "</div></div>",
                 unsafe_allow_html=True,
             )
-            with st.form("login_form"):
-                username = st.text_input("用户名", placeholder="请输入用户名")
-                password = st.text_input("密码", type="password", placeholder="请输入密码")
+            if demo_mode:
+                st.caption("选择体验身份，自动填入账号和密码")
+                with st.container(horizontal=True, gap="small"):
+                    for account,(name,_) in DEMO_USERS.items():
+                        st.button(name,key="fill_"+account,width="stretch",
+                                  on_click=fill_demo,args=(account,))
+            with st.form("login_form",border=False):
+                username = st.text_input("用户名", placeholder="请输入用户名",key="account_name")
+                password = st.text_input("密码", type="password", placeholder="请输入密码",key="account_pass")
                 submitted = st.form_submit_button("登录", type="primary", width="stretch")
             if submitted:
                 try:
@@ -626,8 +658,10 @@ if not st.session_state.user:
                     st.error(str(exc))
                 except Exception as exc:
                     st.error(f"登录暂时失败：{exc}")
+            if demo_mode:st.caption("独立体验 · 仅使用虚拟资料，关闭体验程序后重置")
         with st.expander("首次登录与账号帮助"):
-            initial = rag.initial_accounts()
+            initial = ({"admin":"Admin@123", "student":"Workshop@123","counselor":"Workshop@123"}
+                       if os.getenv("CAMPUS_ISOLATED_DEMO")=="1" else rag.initial_accounts())
             st.table([{"身份": label, "用户名": name, "密码": initial.get(name,"请使用修改后的密码")}
                       for name,label in (("admin","管理员"),("student","学生"),("counselor","辅导员"))])
             st.caption("已经修改过密码的账号，请使用修改后的密码。等待解锁不会重置密码。")
@@ -662,32 +696,36 @@ if user.get("must_change_password"):
             st.rerun()
     st.stop()
 
-nav_groups = {
-    "智能校务": ["工作台", "教务问答", "办事向导"],
-    "成长与机会": (["我的成长档案"] if user["role"] == "student" else []) +
-                  ["机会雷达", "协同申办", "制度图谱"],
-    "校园工具": ["消息中心", "校园服务", "校园社区"],
-    "知识管理": ["我的知识库", "知识治理", "评测中心", "版本对比"],
-    "运营管理": ["数据看板"],
-}
-nav_groups["智能校务"].append("智行办事")
-if user["role"] == "admin":
-    nav_groups["成长与机会"] += ["政策实验室", "智能体评测"]
-    nav_groups["运营管理"] += ["文档管理", "自动诊断", "审计日志", "系统维护"]
+role = user["role"]
+nav_groups = sections(role)
+nav_index = routes(nav_groups, role)
+pending = st.session_state.pop("pending_navigation", None)
+page = st.session_state.get("active_route", "工作台")
+if pending:
+    target, subpage = pending
+    if target == "智行办事":
+        subpage = st.session_state.pop("requested_rules_tab", subpage)
+        if st.session_state.get("requested_business") is not None:
+            subpage = "业务目录"
+    page = resolve(target, subpage, role)
+    if page == "校园社区":
+        permitted = COMMUNITY + (("内容审核",) if role == "admin" else ())
+        st.session_state.community_page = subpage if subpage in permitted else "校园论坛"
+if page not in nav_index:
+    page = "工作台"
+if st.session_state.get("hub_input", ("", ""))[0] != page:
+    st.session_state.pop("hub_input", None)
+st.session_state.active_route = page
+if page!="校园出题":
+    st.session_state.pop("action_project",None)
+nav_group = nav_index[page]
+if page != "协同申办":
+    for transient in ("filing_seed", "correction_id", "proof_text_cache", "last_intent"):
+        st.session_state.pop(transient, None)
 
-# 页面按钮在侧栏控件之后执行，因此先暂存目标，在下一次脚本运行、控件创建前应用。
-pending_navigation = st.session_state.pop("pending_navigation", None)
-if pending_navigation:
-    pending_page, pending_subpage = pending_navigation
-    for group_name, pages in nav_groups.items():
-        if pending_page in pages:
-            st.session_state.nav_group = group_name
-            st.session_state.nav_page = pending_page
-            break
-    if pending_page == "校园社区" and pending_subpage:
-        st.session_state.community_page = pending_subpage
-    if pending_page == "校园服务" and pending_subpage:
-        st.session_state.service_page = pending_subpage
+
+def queue_page(target):
+    st.session_state.pending_navigation = (target, "")
 
 
 def open_page(target: str, subpage: str = "") -> None:
@@ -696,13 +734,22 @@ def open_page(target: str, subpage: str = "") -> None:
 
 
 page_descriptions = {
+    **hub_ui.PAGES,
+    **({"我想学":"查看意向，比较排班方案，确认讲师与机位后再发布。", "校园出题":"发布校园委托，确认分工，为每版交付写下反馈。"} if role!="student" else {}),
     "我的成长档案": "记录成绩、经历和目标，观察自己的变化。",
     "机会雷达": "哪些机会适合你？试着移动滑块，看看离目标还差多少。",
-    "协同申办": "说出想办的事，核对材料和申请表，再由你确认提交。",
+    "协同申办": ("说出想办的事，核对材料和申请表，再由你确认提交。" if role == "student"
+                 else "体验学生填表和材料核验流程，预览不会提交申请。"),
     "制度图谱": "跟着连线查看业务条件、共用材料和审批部门。",
-    "政策实验室": "在同一批模拟学生中，观察门槛变化对机会分布和预算的影响。",
+    "版本沙盘": "在同一批模拟学生中，观察门槛变化对机会分布和预算的影响。",
     "智能体评测": "用标注样例逐项核验资格、材料和申办结果。",
-    "智行办事": "检查制度条款、模拟版本影响，并办理已发布的制度业务。",
+    "制度编译": "导入制度，核对申请条件和办理流程，再确认发布。",
+    "申请进度": "查看每份申请到了哪一步，核对材料和审批结果。",
+    "制度审计": "按时间查看制度发布、申报与审批记录。",
+    "业务目录": "选择已发布的事项，手动填写信息并确认材料清单。",
+    "我的课表": "查看课程、导入课表或查找空教室。",
+    "活动报名": "查找校园活动，查看报名情况。",
+    "学业规划": "结合年级和目标制定学习计划。",
     "工作台": "常用入口、今日安排和最近动态，一眼找到下一步要做的事。",
     "消息中心": "集中查看私信、评论回复、活动报名和内容审核结果。",
     "教务问答": "从权限范围内的制度中找依据，给出结论、要点和可信来源。",
@@ -728,102 +775,117 @@ with st.sidebar:
         f"<span>{html.escape(role_text(user['role']))}</span></div>",
         unsafe_allow_html=True,
     )
-    allowed_names = "、".join(GROUPS[g] for g in ROLE_ACCESS[user["role"]])
-    st.caption(f"当前可访问：{allowed_names}")
-    if unread_count:
-        st.info(f"消息中心有 {unread_count} 条未读消息")
-    st.markdown("<div class='section-kicker'>功能导航</div>", unsafe_allow_html=True)
-    nav_group = st.selectbox(
-        "功能分区", list(nav_groups), key="nav_group", label_visibility="collapsed"
-    )
-    if st.session_state.get("nav_page") not in nav_groups[nav_group]:
-        st.session_state.nav_page = nav_groups[nav_group][0]
-    page = st.radio(
-        "选择功能", nav_groups[nav_group], key="nav_page", label_visibility="collapsed",
-        format_func=lambda name: (
-            f"{name}（{unread_count} 条未读）"
-            if name == "消息中心" and unread_count else name
-        ),
-    )
+    if demo_mode:
+        st.caption("切换体验身份 · 虚拟数据")
+        with st.container(key="demo_roles"):
+            for account,(title,secret) in DEMO_USERS.items():
+                if account!=user["username"] and st.button("体验"+title+"端",width="stretch"):
+                    other=rag.authenticate(account,secret)
+                    if other:
+                        previous=st.session_state.get("active_route")
+                        st.session_state.clear()
+                        st.session_state.user=other
+                        if previous in ("校园出题","我想学","申请进度","协同申办"):
+                            destination="申请进度" if previous=="协同申办" else previous
+                            st.session_state.pending_navigation=(destination,"")
+                            if destination=="我想学" and account=="admin":
+                                st.session_state.hub_input=("我想学","核对开班")
+                        st.rerun()
+                    else:
+                        st.warning("体验密码已变动，请退出后重新登录。")
+    for group, destinations in list(nav_groups.items())[MAIN_COUNT:]:
+        title = group + (f" · {unread_count} 条未读" if unread_count and group == "我的消息" else "")
+        if group in ("我的消息","校园交流"):
+            st.button(title, key=f"side_{destinations[0]}", width="stretch",
+                      type="primary" if nav_group == group else "secondary",
+                      on_click=queue_page, args=(destinations[0],))
+    with st.expander("更多工具",expanded=nav_group in list(nav_groups)[MAIN_COUNT+2:]):
+        for title,destinations in list(nav_groups.items())[MAIN_COUNT+2:]:
+            st.button(title,key=f"side_{destinations[0]}",width="stretch",
+                      type="primary" if nav_group==title else "secondary",
+                      on_click=queue_page,args=(destinations[0],))
+        st.caption("可查资料 · "+"、".join(GROUPS[g] for g in ROLE_ACCESS[user["role"]]))
     st.divider()
-
-    qa_api = None
-    if user["role"] == "admin":
-        with st.expander("问答 API"):
-            if st.checkbox("本次登录使用外部模型"):
-                st.caption("问答发送问题和命中摘录。启用模型编译时发送制度正文，知识治理可单独选择发送摘要用的原文。")
-                endpoint = st.text_input("兼容接口地址",placeholder="https://服务域名/v1").strip()
-                model_id = st.text_input("模型或接入点 ID").strip()
-                secret = st.text_input("API 密钥",type="password").strip()
-                if endpoint.startswith("https://") and model_id and secret:
-                    qa_api = {"base":endpoint, "model":model_id, "key":secret}
-                else:
-                    st.caption("填写完整的 HTTPS 地址、模型和密钥后启用。")
-    with st.expander("本地模型设置"):
-        model_options = ["qwen2.5:7b", "qwen2.5:3b", "qwen:1.8b"]
-        llm_model = st.selectbox(
-            "本地回答模型",
-            model_options,
-            index=model_options.index(default_local_model()),
-            key="local_answer_model",
-            on_change=on_model_change,
-        )
-        if llm_model == "qwen2.5:7b":
-            st.caption("推荐：总结和理解追问的效果更好，需要较多内存。首次使用前运行 ollama pull qwen2.5:7b。")
-        elif llm_model == "qwen2.5:3b":
-            st.caption("低配置备用：占用资源较少，但总结能力弱于 7b。")
-        else:
-            st.caption("仅作旧版兼容，更容易重复或漏答，不建议日常使用。")
-        embedding_model = st.text_input("嵌入模型", value="bge-m3")
-        base_url = st.text_input("Ollama 地址", value="http://127.0.0.1:11434")
-        st.caption("更换嵌入模型后，需要重新向量化全部现有文档。")
-        rag = get_rag(llm_model, embedding_model, base_url)
-
-    with st.expander("问答偏好"):
-        top_k = st.slider("最多显示来源数", 1, 5, 3)
-        retrieval_mode = st.radio(
-            "检索模式",
-            ["hybrid", "vector", "bm25"],
-            format_func=lambda value: {
-                "hybrid": "两种方式一起找", "vector": "按意思找（向量）", "bm25": "按关键词找（BM25）"
-            }[value],
-        )
-        use_rerank = st.checkbox("找到资料后再精细排序（BGE Rerank）", value=False)
-        if use_rerank:
-            st.caption("第一次使用需要下载排序模型，之后可在本地运行；不开启也能正常问答。")
-
+    quiet = st.toggle("减少动效", key="quiet_motion", help="关闭新增的过场和悬停动画，保留进度提示。")
+    with st.expander("问答与模型设置"):
+        qa_api = None
+        if user["role"] == "admin":
+            with st.expander("问答 API"):
+                if st.checkbox("本次登录使用外部模型"):
+                    st.caption("问答发送问题和命中摘录。启用模型编译时发送制度正文，摘要与变更可单独选择发送摘要用的原文。")
+                    endpoint = st.text_input("兼容接口地址",placeholder="https://服务域名/v1").strip()
+                    model_id = st.text_input("模型或接入点 ID").strip()
+                    secret = st.text_input("API 密钥",type="password").strip()
+                    if endpoint.startswith("https://") and model_id and secret:
+                        qa_api = {"base":endpoint, "model":model_id, "key":secret}
+                    else:
+                        st.caption("填写完整的 HTTPS 地址、模型和密钥后启用。")
+        with st.expander("本地模型设置"):
+            model_options = ["qwen2.5:7b", "qwen2.5:3b", "qwen:1.8b"]
+            llm_model = st.selectbox(
+                "本地回答模型",
+                model_options,
+                index=model_options.index(default_local_model()),
+                key="local_answer_model",
+                on_change=on_model_change,
+            )
+            if llm_model == "qwen2.5:7b":
+                st.caption("推荐：总结和理解追问的效果更好，需要较多内存。首次使用前运行 ollama pull qwen2.5:7b。")
+            elif llm_model == "qwen2.5:3b":
+                st.caption("低配置备用：占用资源较少，但总结能力弱于 7b。")
+            else:
+                st.caption("仅作旧版兼容，更容易重复或漏答，不建议日常使用。")
+            embedding_model = st.text_input("嵌入模型", value="bge-m3")
+            base_url = st.text_input("Ollama 地址", value="http://127.0.0.1:11434")
+            st.caption("更换嵌入模型后，需要重新向量化全部现有文档。")
+            rag = get_rag(llm_model, embedding_model, base_url)
+    
+        with st.expander("问答偏好"):
+            top_k = st.slider("最多显示来源数", 1, 5, 3)
+            retrieval_mode = st.radio(
+                "检索模式",
+                ["hybrid", "vector", "bm25"],
+                format_func=lambda value: {
+                    "hybrid": "两种方式一起找", "vector": "按意思找（向量）", "bm25": "按关键词找（BM25）"
+                }[value],
+            )
+            use_rerank = st.checkbox("找到资料后再精细排序（BGE Rerank）", value=False)
+            if use_rerank:
+                st.caption("第一次使用需要下载排序模型，之后可在本地运行；不开启也能正常问答。")
+    
     st.divider()
-    if st.button("生成我的问答 CSV", use_container_width=True):
-        try:
-            st.session_state.qa_csv = rag.export_qa_csv(user)
-            st.success("CSV 已生成，仅包含当前账户的问答。")
-        except Exception as exc:
-            st.error(f"导出失败：{exc}")
-    if st.session_state.get("qa_csv"):
-        st.download_button(
-            "下载问答记录 CSV",
-            data=st.session_state.qa_csv,
-            file_name="校务通_问答记录.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
-        st.caption("已嵌入当前账户的零宽溯源水印")
-
-    if st.button("导出我的全部记录", use_container_width=True):
-        try:
-            with st.spinner("正在整理个人课表、问答和活动记录……"):
-                st.session_state.personal_export = rag.export_personal_data(user)
-            st.success("个人数据包已生成。")
-        except Exception as exc:
-            st.error(f"导出失败：{exc}")
-    if st.session_state.get("personal_export"):
-        st.download_button(
-            "下载个人数据 ZIP", data=st.session_state.personal_export,
-            file_name=f"校务通_{user['username']}_个人数据.zip", mime="application/zip",
-            use_container_width=True,
-        )
-        st.caption("只含自己的课表、问答和活动报名，不含其他用户资料。")
-
+    with st.expander("导出个人记录"):
+        if st.button("生成我的问答 CSV", use_container_width=True):
+            try:
+                st.session_state.qa_csv = rag.export_qa_csv(user)
+                st.success("CSV 已生成，仅包含当前账户的问答。")
+            except Exception as exc:
+                st.error(f"导出失败：{exc}")
+        if st.session_state.get("qa_csv"):
+            st.download_button(
+                "下载问答记录 CSV",
+                data=st.session_state.qa_csv,
+                file_name="校务通_问答记录.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+            st.caption("已嵌入当前账户的零宽溯源水印")
+    
+        if st.button("导出我的全部记录", use_container_width=True):
+            try:
+                with st.spinner("正在整理个人课表、问答和活动记录……"):
+                    st.session_state.personal_export = rag.export_personal_data(user)
+                st.success("个人数据包已生成。")
+            except Exception as exc:
+                st.error(f"导出失败：{exc}")
+        if st.session_state.get("personal_export"):
+            st.download_button(
+                "下载个人数据 ZIP", data=st.session_state.personal_export,
+                file_name=f"校务通_{user['username']}_个人数据.zip", mime="application/zip",
+                use_container_width=True,
+            )
+            st.caption("只含自己的课表、问答和活动报名，不含其他用户资料。")
+    
     with st.expander("修改密码"): 
         with st.form("password_form"):
             old_password = st.text_input("原密码", type="password")
@@ -837,13 +899,24 @@ with st.sidebar:
             except Exception as exc:
                 st.error(str(exc))
 
-    if st.button("退出登录", use_container_width=True):
+    if st.button("退出登录", width="stretch"):
         st.session_state.clear()
         st.rerun()
 
 
 def show_sources(sources: list[dict], record_id: int) -> None:
     if not sources:
+        return
+    if sources[0].get("candidates"):
+        with st.expander("当时匹配的事项"):
+            st.text(sources[0]["content"])
+        return
+    if sources[0].get("policy_id"):
+        source = sources[0]
+        with st.expander(f"核对当时的规则与清单 · 版本 #{source['policy_id']}"):
+            st.text(source["source"])
+            st.text(source["evidence"])
+            st.caption("这是回答当时的发布记录。办理前请核对当前版本。")
         return
     with st.expander(f"答案依据（{len(sources)} 条，已提取关键句）"):
         for source in sources:
@@ -950,6 +1023,10 @@ def render_study_plan(plan_text: str) -> None:
 
 
 def show_answer_meta(record: dict) -> None:
+    if record["retrieval_mode"] == "policy":
+        st.caption(f"{record['created_at']} · 已发布制度核验 · 本地计算，无需请求模型")
+        show_feedback(record)
+        return
     confidence = int(record.get("confidence", 0))
     mode_names = {"hybrid": "混合", "vector": "纯向量", "bm25": "纯 BM25"}
     mode = mode_names.get(record.get("retrieval_mode"), record.get("retrieval_mode") or "旧版")
@@ -972,6 +1049,10 @@ def show_answer_meta(record: dict) -> None:
     else:
         st.caption("回答参考可信度：未计算（没有可直接使用的资料）。")
 
+    show_feedback(record)
+
+
+def show_feedback(record):
     feedback = record.get("feedback", "")
     if feedback:
         st.caption("已反馈：" + ("有用" if feedback == "useful" else "无用"))
@@ -1022,46 +1103,69 @@ def render_documents() -> None:
     st.dataframe(rows, use_container_width=True, hide_index=True)
 
 
+if quiet:
+    st.markdown("""<style>.stApp *,.stApp *::before,.stApp *::after{
+       transition-duration:0s!important;animation:none!important;scroll-behavior:auto!important}
+       .campus-track.running .rail:after,[data-testid="stSpinner"]:after{display:none}</style>""",
+       unsafe_allow_html=True)
+dock(nav_groups, page, user["role"], quiet)
+arrive = "arrive" if st.session_state.get("last_visible_page") != page else ""
+st.session_state.last_visible_page = page
 section_style, illustration = {
-    "成长与机会": ("life", "studio.webp"),
-    "智能校务": ("study", "studio.webp"),
-    "校园工具": ("life", "campus.webp"),
-    "知识管理": ("archive", "handbook.webp"),
-    "运营管理": ("operations", "handbook.webp"),
-}[nav_group]
-st.markdown(
-    f"""<div class="atlas-head {section_style}"><div class="atlas-copy">
+    "约课与组队": ("life", "campus.webp"),
+    "开班与项目": ("life", "campus.webp"),
+    "学习与日程": ("study", "studio.webp"),
+    "日程与通知": ("study", "studio.webp"),
+    "制度资料": ("archive", "handbook.webp"),
+    "制度与资源": ("archive", "handbook.webp"),
+    "校园生活": ("life", "campus.webp"),
+    "办事申请": ("life", "studio.webp"),
+    "办事审批": ("life", "studio.webp"),
+    "制度管理": ("archive", "handbook.webp"),
+    "查校规": ("archive", "handbook.webp"),
+    "统计与评测": ("operations", "handbook.webp"),
+    "系统管理": ("operations", "handbook.webp"),
+}.get(nav_group, ("study", "studio.webp"))
+if page != "工作台":
+    from journey_ui import breadcrumb
+    breadcrumb(page,open_page)
+    st.markdown(
+        f"""<div class="atlas-head {section_style} {arrive}"><div class="atlas-copy">
     <div class="atlas-meta">{nav_group}　/　本地工作台 · {html.escape(role_text(user['role']))}</div>
-    <h1>{html.escape(page)}</h1><p>{html.escape(page_descriptions.get(page, ''))}</p></div>
+    <h1>{nav_label(page, role)}</h1><p>{html.escape(page_descriptions.get(page, ''))}</p></div>
     <div class="atlas-art" aria-hidden="true" style="background-image:url(data:image/webp;base64,{visual_assets(illustration)})"></div>
     </div>""",
-    unsafe_allow_html=True,
-)
+        unsafe_allow_html=True,
+    )
 
-if page in nav_groups["成长与机会"]:
+choices = nav_groups[nav_group]
+if len(choices) > 1:
+    key = "section_" + nav_group
+    active = PARENT.get(page, page)
+    if st.session_state.get(key) != active:
+        st.session_state[key] = active
+
+    def select_task():
+        queue_page(st.session_state[key])
+
+    st.segmented_control(nav_group, choices, key=key, required=True,
+                         format_func=lambda p: nav_label(p, role), on_change=select_task,
+                         label_visibility="collapsed", width="stretch")
+for child, parent in PARENT.items():
+    if child in nav_index and page in (child,parent):
+        target = parent if page == child else child
+        st.button(("返回" if page == child else "") + nav_label(target,role),
+                  key=f"jump_{target}", on_click=queue_page, args=(target,), icon=":material/arrow_forward:")
+
+if page in hub_ui.PAGES:
+    hub_ui.show(page, user, rag, open_page)
+elif page in GROWTH:
     show_growth(page, user, open_page, rag)
 elif page == "工作台":
+    hub_ui.home(user, rag, open_page, visual_assets,quiet)
     if st.session_state.pop("password_changed_notice", False):
         st.success("密码已修改，请妥善保管新密码。")
-    try:
-        stats = rag.get_stats(user)
-    except Exception:
-        stats = {"documents": 0, "today_qa": 0}
     workbench_settings = rag.get_user_settings(user)
-    today_courses = rag.get_schedule(
-        user, date.today().isoweekday(), week=workbench_settings["current_week"]
-    )
-    active_activities = sum(a["status"] == "published" for a in rag.get_activities(user))
-    overview = st.columns(4)
-    overview[0].metric("可访问文档", stats.get("documents", 0))
-    overview[1].metric("今日问答", stats.get("today_qa", 0))
-    overview[2].metric("今日课程", len(today_courses))
-    overview[3].metric("进行中活动", active_activities)
-    highlights(user, open_page)
-
-    st.markdown("<div class='section-kicker'>常用功能</div>", unsafe_allow_html=True)
-    if st.button("打开智行办事", key="quick_rulelens"):
-        open_page("智行办事")
     all_quick_items = [
         ("教务问答", "查制度、问流程，直接查看结论和原文依据。", "去问一个问题", ""),
         ("办事向导", "把办事条件、材料和步骤整理成清单。", "生成办理清单", ""),
@@ -1074,64 +1178,42 @@ elif page == "工作台":
         [item for item in all_quick_items if item[0] in favorites]
         if favorites else [item for item in all_quick_items if item[0] != "校园社区"]
     )
-    quick_cols = st.columns(min(4, len(quick_items)))
-    for index, (target, copy, button_text, subpage) in enumerate(quick_items):
-        with quick_cols[index % len(quick_cols)]:
-            with st.container(border=True):
-                st.markdown(f"<div class='quick-title'>{target}</div><div class='quick-copy'>{copy}</div>", unsafe_allow_html=True)
-                if st.button(button_text, key=f"quick_{target}", use_container_width=True):
-                    open_page(target, subpage)
-    with st.expander("收藏我常用的功能"):
-        st.caption("最多收藏 5 项；保存后，工作台只显示这些入口。取消全部收藏即可恢复默认四项。")
-        selected_favorites = st.multiselect(
-            "常用功能", [item[0] for item in all_quick_items], default=favorites,
-            key="workbench_favorites",
-        )
-        if st.button("保存常用功能", key="save_workbench_favorites"):
-            if len(selected_favorites) > 5:
-                st.error("最多收藏 5 项。")
-            else:
-                rag.set_favorites(user, selected_favorites)
-                st.rerun()
-
-    st.markdown("<div class='section-kicker'>今日动态</div>", unsafe_allow_html=True)
-    recent_col, schedule_col = st.columns([1.25, 1])
-    with recent_col:
-        st.markdown("**最近问答**")
-        recent_records = rag.get_qa_records(user, limit=3)
-        if not recent_records:
-            st.caption("还没有问答记录，点击上方“去问一个问题”开始。")
-        for record in recent_records:
-            with st.container(border=True):
-                st.markdown(f"**{record['question']}**")
-                st.caption(record["created_at"])
-                st.text(plain_answer(record["answer"])[:150] + "……")
-                if st.button("继续查看", key=f"recent_qa_{record['id']}"):
-                    open_page("教务问答")
-    with schedule_col:
-        st.markdown("**接下来的课程**")
-        upcoming = rag.get_upcoming_classes(user)
-        if not upcoming:
-            st.caption("今天没有尚未开始的已录入课程。")
-        for course in upcoming[:3]:
-            with st.container(border=True):
-                st.markdown(f"**{course['course_name']}**")
-                st.caption(f"{course['start_time']} · {course['location'] or '地点未填写'} · 约 {course['minutes']} 分钟后")
-        if st.button("管理本周课表", use_container_width=True):
-            open_page("校园服务", "我的课表")
+    with st.expander("我的快捷方式与最近问答"):
+        quick_cols = st.columns(2)
+        for index,(target,copy,button_text,subpage) in enumerate(quick_items):
+            if quick_cols[index%2].button(button_text,key="quick_"+target,width="stretch"):
+                open_page(target,subpage)
+        selected=st.multiselect("自选快捷方式",[item[0] for item in all_quick_items],default=favorites,
+                                format_func=lambda p:nav_label(p,role),key="workbench_favorites")
+        if st.button("保存常用功能",key="save_workbench_favorites"):
+            rag.set_favorites(user,selected)
+            st.rerun()
+        for record in rag.get_qa_records(user,limit=3):
+            st.text(record["question"])
+            st.caption(plain_answer(record["answer"])[:140])
+            if st.button("继续查看",key=f"recent_qa_{record['id']}"):
+                open_page("教务问答")
 
 if page == "教务问答":
+    rulelens_service.init()
+    service_catalog = rulelens_service.dispatch("catalog", {}, role, user["username"])
+    qa_track = st.empty()
+    fresh_id = st.session_state.pop("fresh_answer", None)
     if st.session_state.get("rerank_notice"):
         st.warning(st.session_state.pop("rerank_notice"))
     if st.session_state.get("generation_notice"):
         st.caption(st.session_state.pop("generation_notice"))
     records = list(reversed(rag.get_qa_records(user, limit=30)))
     retry = False
-    with st.container(height=520, border=False):
+    by_documents = False
+    with st.container(height=560, border=False):
         if not records:
-            st.info("请输入问题开始咨询。系统只会检索当前角色有权访问的知识库。")
+            st.info("可以问申请条件、办理材料或制度条款。请使用脱敏信息，提问和回答会保存在历史记录。")
+            if service_catalog:
+                st.caption("可直接询问已发布的事项，例如「" + service_catalog[0]["title"] + "需要哪些材料？」")
         # 最新记录置顶，提交后无需先滚到最底部；records 仍保持时间顺序供追问使用。
-        for record in reversed(records):
+        visible = st.session_state.get("qa_visible", 4)
+        for record in reversed(records[-visible:]):
             with st.container(border=True):
                 st.markdown("<div class='message-label user'>你的问题</div>", unsafe_allow_html=True)
                 st.markdown(
@@ -1143,35 +1225,59 @@ if page == "教务问答":
                     st.caption(f"追问已理解为：{resolved}")
             with st.container(border=True):
                 st.markdown("<div class='message-label'>校务通回答</div>", unsafe_allow_html=True)
+                fresh = "fresh" if record["id"] == fresh_id else ""
                 st.markdown(
-                    f"<div class='answer-text'>{html.escape(plain_answer(record['answer']))}</div>",
+                    f"<div class='answer-text {fresh}'>{html.escape(plain_answer(record['answer']))}</div>",
                     unsafe_allow_html=True,
                 )
                 if record["id"] == records[-1]["id"]:
-                    retry = st.button("重新回答", key=f"qa_retry_{record['id']}",
-                                      help="按当前模型和知识库重新作答，保留上次结果以便对照。")
-                    question_tools(resolved,user,open_page,record["sources"])
+                    with st.container(horizontal=True):
+                        retry = st.button("重新回答", key=f"qa_retry_{record['id']}",
+                                          help="使用最新资料重新回答，保留上次结果以便对照。")
+                        if record["retrieval_mode"] == "policy":
+                            by_documents = st.button("改查文档原文", key=f"docs_{record['id']}",
+                                                     help="用同一问题检索知识库，按侧栏的模型设置回答。")
+                    question_tools(resolved,user,open_page,record["sources"],service_catalog,record["id"])
+                    if role=="student":
+                        related = hub_ui.understand(resolved)["route"]
+                        if related in hub_ui.PAGES and st.button("继续去"+nav_label(related,role),key="qa_hub"):
+                            st.session_state.hub_input=(related,resolved)
+                            open_page(related)
                 show_sources(record["sources"], int(record["id"]))
                 st.divider()
                 show_answer_meta(record)
+        if visible < len(records) and st.button(f"查看更多问答（还剩 {len(records)-visible} 条）"):
+            st.session_state.qa_visible = visible + 6
+            st.rerun()
 
     question = st.chat_input("请输入要查询的教务制度、办理条件或流程")
+    question = st.session_state.pop("home_question", None) or question
     history = records
-    if retry:
+    if retry or by_documents:
         question = records[-1]["question"]
+        if by_documents:
+            subject = records[-1]["sources"][0]["source"]
+            if subject not in question and not records[-1]["sources"][0].get("candidates"):
+                question = (subject + " · " + question)[:500]
         history = records[:-1]
     if question:
         try:
-            with st.spinner("正在权限范围内检索并生成回答……"):
+            def report_qa(step):
+                track(["理解问题", "查找依据", "整理回答", "保存结果"], step,
+                      title="正在回答你的问题", busy=True, slot=qa_track)
+            with st.spinner("正在权限范围内检索并生成回答……", show_time=True):
                 result = rag.ask(
                     user,
                     question,
                     top_k=top_k,
                     retrieval_mode=retrieval_mode,
                     use_rerank=use_rerank,
-                    history=[{"question": item["question"], "resolved_question": item.get("resolved_question")} for item in history[-2:]],
+                    history=history[-2:],
+                    service_catalog=None if by_documents else service_catalog,
                     qa_api=qa_api,
+                    on_stage=report_qa,
                 )
+            st.session_state.fresh_answer = result["record_id"]
             if result.get("rerank_notice"):
                 st.session_state.rerank_notice = result["rerank_notice"]
             if result.get("generation_notice"):
@@ -1179,10 +1285,11 @@ if page == "教务问答":
             st.session_state.pop("qa_csv", None)
             st.rerun()
         except Exception as exc:
+            qa_track.empty()
             st.error(f"处理失败：{exc}")
 
 if page == "办事向导":
-    st.subheader("引导式事务办理")
+    st.subheader("生成办理清单")
     st.caption(
         "使用说明：输入“缓考”“转专业”等具体事项，系统会从你有权查看的制度中整理条件、材料、步骤和时间。"
         "你可以勾选已经准备好的材料，再导出办理清单。资料没写清楚的部分会留空，不会自动补写。"
@@ -1313,7 +1420,7 @@ if page == "消息中心":
                 st.rerun()
 
 if page == "校园社区":
-    community_names = ["校园论坛", "失物招领", "二手交易", "心情树洞", "站内私信"]
+    community_names = list(COMMUNITY)
     if user["role"] == "admin":
         community_names.append("内容审核")
     community_page = st.radio(
@@ -1570,12 +1677,8 @@ if page == "校园社区":
                         rag.review_moderation_item(user, item["table"], item["id"], False)
                         st.rerun()
 
-if page == "校园服务":
-    service_page = st.radio(
-        "校园服务功能", ["我的课表", "活动报名", "学业规划"],
-        key="service_page", horizontal=True, label_visibility="collapsed",
-    )
-
+if page in SERVICES:
+    service_page = page
     if service_page == "我的课表":
         st.subheader("课表、上课提醒与空教室参考")
         st.caption("可手动录入或批量导入课程，支持周次、单双周、编辑和冲突检查。提醒按本机时间计算，只在打开本页面时显示，不会发送系统推送；空教室只根据已录入课表估算，不是学校教务处的实时教室数据。")
@@ -1601,7 +1704,7 @@ if page == "校园服务":
                 ]
                 edited_periods = st.data_editor(
                     period_rows, key="period_times_editor", hide_index=True,
-                    use_container_width=True, disabled=["节次"],
+                    width="stretch", disabled=["节次"],
                     column_config={
                         "节次": st.column_config.NumberColumn("节次"),
                         "开始时间": st.column_config.TextColumn("开始时间（HH:MM）", required=True),
@@ -2187,12 +2290,15 @@ if page == "评测中心":
         "如果这道题在知识库中没有答案，请取消“应当找到资料”。"
     )
     if st.button("开始评测", type="primary"):
+        meter = st.progress(0., text="正在核对用例")
         try:
             with st.spinner("正在逐条执行真实检索……"):
                 st.session_state.last_evaluation = rag.evaluate_retrieval(
-                    user, cases, retrieval_mode=retrieval_mode, use_rerank=use_rerank
+                    user, cases, retrieval_mode=retrieval_mode, use_rerank=use_rerank,
+                    on_case=lambda n,total: meter.progress(n/total, text=f"已检索 {n} / {total} 条")
                 )
         except Exception as exc:
+            meter.empty()
             st.error(f"评测失败：{exc}")
 
     evaluation = st.session_state.get("last_evaluation")
@@ -2270,6 +2376,8 @@ if page == "版本对比":
                 f"{version.get('retrieval_mode', 'hybrid')} · "
                 f"置信度 {version.get('confidence', 0)}"
             )
+            if version.get("retrieval_mode") == "policy":
+                title = f"#{version['id']} · {version['created_at']} · 已发布制度核验"
             with st.expander(title, expanded=len(versions) == 1):
                 st.text(plain_answer(version["answer"]))
                 st.caption(
@@ -2346,23 +2454,29 @@ if user["role"] == "admin":
         def run_import_tasks(items: list[dict]) -> None:
             task_rows = []
             failed_items = []
-            for item in items:
+            total = len(items)
+            meter = st.progress(0., text=f"准备处理 {total} 份文件")
+            for index,item in enumerate(items):
                 name = item["name"]
+                progress_slot = None
                 try:
                     with st.status(f"{name}：正在入库", expanded=True) as task_status:
-                        st.write("1. 保存原文件")
+                        phases = ["保存原件", "记录版本", "建立检索"]
+                        progress_slot = st.empty()
+                        track(phases, 0, title="文件入库", slot=progress_slot, busy=True)
                         filename = rag.save_document(
                             user, target_group, name, item["content"]
                         )
-                        st.write("2. 保存版本与有效期")
+                        track(phases, 1, title="文件入库", slot=progress_slot, busy=True)
                         rag.set_document_metadata(
                             user, target_group, filename, academic_year,
                             effective_date, expiry_date, is_current, replaces,
                         )
-                        st.write("3. 读取内容并整理成可搜索的资料")
+                        track(phases, 2, title="文件入库", slot=progress_slot, busy=True)
                         count = rag.index_document(
                             user, target_group, filename, use_ocr=enable_ocr, allow_keyword_fallback=True
                         )
+                        track(phases, 3, title="文件已可检索", slot=progress_slot)
                         detail = f"{count} 个切片" if count >= 0 else f"{-count} 个切片可关键词检索，待补向量"
                         task_status.update(
                             label=f"{filename} · {detail}",
@@ -2370,9 +2484,13 @@ if user["role"] == "admin":
                         )
                     task_rows.append({"文件": filename, "状态": "完成" if count >= 0 else "可搜索", "详情": detail})
                 except Exception as exc:
+                    if progress_slot is not None:
+                        progress_slot.empty()
                     task_rows.append({"文件": name, "状态": "失败", "详情": str(exc)})
                     failed_items.append(item)
                     st.error(f"{name} 导入失败：{exc}")
+                meter.progress((index+1)/total,
+                    text=f"已处理 {index+1} / {total} 份 · 可搜索 {index+1-len(failed_items)} · 失败 {len(failed_items)}")
             st.session_state.import_tasks = task_rows
             st.session_state.failed_imports = failed_items
 
@@ -2478,6 +2596,14 @@ if user["role"] == "admin":
                         st.error(f"删除失败：{exc}")
 
     if page == "系统维护":
+        with st.expander("新增学生账号 · 用于校内协作"):
+            with st.form("hub_account", clear_on_submit=True):
+                new_user = st.text_input("新账号（小写字母开头）")
+                first = st.text_input("一次性初始密码（至少 10 位）", type="password")
+                if st.form_submit_button("创建学生账号"):
+                    hub_ui.action(hub_ui.Hub(rag,user).add_student,new_user.strip(),first)
+            if st.session_state.pop("hub_notice", None):
+                st.success("已创建，请让本人在首次登录后修改密码。")
         st.subheader("本机数据备份与恢复")
         st.caption("完整备份包含数据库、原始文档和本地向量库。备份含账户密码哈希和私人内容，请妥善保存，不要上传到公开仓库。")
         if st.button("生成完整备份", type="primary"):
@@ -2614,5 +2740,5 @@ if user["role"] == "admin":
             st.info("暂无审计记录。")
 
 
-if page == "智行办事":
-    show_rulelens(user, qa_api)
+if page in RULES:
+    show_rulelens(user, qa_api, page=page, open_page=open_page)

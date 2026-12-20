@@ -1,0 +1,77 @@
+/* Movement follows navigation and task state. No artificial delays. */
+.campus-track {
+  --leaf:#246751; --honey:#ae6034;
+  background:linear-gradient(112deg,#fffefb,#f6f8f2);
+  border:1px solid #d7dfd4;border-radius:16px;padding:16px 19px;margin:.25rem 0 .65rem;
+  box-shadow:0 5px 18px #26493408;
+}
+.track-title {display:flex;justify-content:space-between;align-items:center;gap:12px;color:#254738}
+.track-title>span {font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums;color:#475f52}
+.rail {height:6px;overflow:hidden;background:#e0e8df;border-radius:6px;margin:13px 0 16px;position:relative}
+.rail i {display:block;height:100%;background:linear-gradient(90deg,#20674e,#4ba384);border-radius:6px;
+ transition:width .34s cubic-bezier(.21,.75,.24,1)}
+.campus-track ol {list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(124px,100%),1fr));
+ gap:12px 10px;margin:0!important;padding:0!important}
+.campus-track ol li {display:flex;gap:9px;align-items:center;padding:0;font-size:13px;line-height:1.4;
+ color:#56655e;overflow-wrap:anywhere}
+.campus-track li b {border-radius:50%;background:#e5eae3;display:grid;place-items:center;flex:none;width:28px;height:28px}
+.campus-track small {display:block;font-size:11px;line-height:1.5}
+.campus-track .done b {background:#d7eddf;color:#16543d}
+.campus-track .active b {background:var(--leaf);color:white;box-shadow:0 0 0 4px #e1efe4}
+.campus-track .active {color:#124a37;font-weight:650}
+.campus-track .returned b {background:#a94730;color:#fff}
+.campus-track .returned {color:#97351e}
+@keyframes campus-enter {from{opacity:0;transform:translateY(9px)}to{opacity:1;transform:none}}
+@keyframes campus-art {from{opacity:.45;transform:scale(1.045)}to{opacity:1;transform:none}}
+@keyframes campus-check {0%{transform:scale(.76)}65%{transform:scale(1.08)}100%{transform:none}}
+@keyframes campus-light {from{transform:translateX(-105%)}to{transform:translateX(420%)}}
+@keyframes campus-in {from{transform:scaleX(0)}to{transform:scaleX(1)}}
+@keyframes campus-orbit {50%{transform:translateY(-3px) rotate(6deg)}}
+@keyframes campus-breathe {50%{box-shadow:0 0 0 7px #29946718}}
+@media (prefers-reduced-motion:no-preference) {
+ .campus-cover,.login-panel,.atlas-head.arrive,.answer-text.fresh,[data-testid="stAlert"] {
+    animation:campus-enter .3s cubic-bezier(.2,.78,.24,1) both}
+ .atlas-head.arrive .atlas-art,.campus-cover [role=img]{animation:campus-art .52s ease-out}
+ .atlas-head.arrive:after{content:"";position:absolute;inset:auto 0 0;height:3px;background:var(--tint);
+    transform-origin:left;animation:campus-in .42s cubic-bezier(.17,.7,.23,1)}
+ .atlas-art,.campus-cover [role=img]{transition:transform .6s cubic-bezier(.25,.72,.16,1)}
+ .atlas-head:hover .atlas-art,.campus-cover:hover [role=img]{transform:scale(1.032)}
+ .campus-track.running .active b{animation:campus-breathe 1.6s ease-in-out infinite}
+ .campus-track.running .rail:after,[data-testid="stSpinner"]:after{
+    content:"";position:absolute;left:0;bottom:0;height:100%;width:25%;
+    background:linear-gradient(90deg,transparent,#e3ab6e,transparent);animation:campus-light 1.5s linear infinite}
+ [data-testid="stSpinner"]{position:relative;overflow:hidden;padding-bottom:6px}
+ [data-testid="stSpinner"]:after{height:2px}
+ .campus-track .done b,[data-testid=stCheckbox] input:checked + span{animation:campus-check .24s ease-out}
+ .rail i,[role=progressbar]>div{transform-origin:left;animation:campus-in .32s ease-out}
+ [data-testid=stProgress] [role=progressbar] div{transition:width .32s ease-out,transform .32s ease-out}
+ [data-testid=stMetric],.stButton button,.stDownloadButton button,.stFormSubmitButton button,
+ [data-testid=stSidebar] [role=radiogroup] label,[class*="st-key-tile_"] {
+    transition:box-shadow .2s ease,background-color .18s,border-color .18s,transform .2s ease}
+ @media(hover:hover){
+   [data-testid=stMetric]:hover,[class*="st-key-tile_"]:hover{transform:translateY(-3px);box-shadow:0 9px 24px #25453516}
+   .stButton button:enabled:hover,.stFormSubmitButton button:enabled:hover,.stDownloadButton button:enabled:hover {
+      box-shadow:0 4px 12px #26403215;transform:translateY(-1px)}
+   [data-testid=stSidebar] [role=radiogroup] label:hover{transform:translateX(3px)}
+   [class*="st-key-tile_"]:hover .tile-icon{animation:campus-orbit .44s ease-out}
+ }
+ .stButton button:enabled:active,.stFormSubmitButton button:enabled:active {transform:scale(.976)}
+ [class*="st-key-tile_"],[data-testid=stMetric] {animation:campus-enter .32s ease-out backwards}
+ [data-testid=stColumn]:nth-child(2) :is([class*="st-key-tile_"],[data-testid=stMetric]){animation-delay:45ms}
+ [data-testid=stColumn]:nth-child(3) :is([class*="st-key-tile_"],[data-testid=stMetric]){animation-delay:90ms}
+ [data-testid=stColumn]:nth-child(4) :is([class*="st-key-tile_"],[data-testid=stMetric]){animation-delay:135ms}
+ [data-testid=stExpander] details[open]>div{animation:campus-enter .2s ease-out}
+}
+[class*="st-key-tile_"]{background:#fffefa;border-radius:15px!important}
+.quick-title{display:flex;align-items:center;gap:.65rem;border:0;padding-top:0}
+.tile-icon{color:var(--metric-accent,#28664f);border-radius:12px;background:color-mix(in srgb,currentColor 12%,white);
+ padding:9px;display:inline-flex}
+.tile-icon svg{width:21px;height:21px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+@media(max-width:520px){.campus-track{padding:12px}.campus-track ol{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(prefers-reduced-motion:reduce){.campus-track *,.atlas-head *,.rail i{animation:none!important;transition:none!important}}
+@media(max-width:640px){
+ .st-key-overview_grid [data-testid="stHorizontalBlock"]{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+ .st-key-overview_grid [data-testid="stColumn"]{min-width:0!important;width:100%!important}
+ .st-key-overview_grid [data-testid="stMetric"]{padding:8px 12px}
+}
+

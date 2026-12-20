@@ -30,6 +30,7 @@ from docx import Document as WordDocument
 import jieba
 from rank_bm25 import BM25Okapi
 from pypdf import PdfReader
+from campus_advisor import published_reply
 
 
 SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".docx"}
@@ -90,6 +91,15 @@ STOPWORDS = {
     "什么", "怎么", "如何", "需要", "可以", "请问", "一下", "知道", "告诉我",
     "本科生", "学生", "学校", "相关", "规定", "办理", "申请", "的", "了", "吗",
 }
+
+
+class _CampusConnection(sqlite3.Connection):
+    """Finish the transaction and promptly release the local database handle."""
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
 
 
 class CampusRAG:
@@ -193,7 +203,7 @@ class CampusRAG:
     # ---------- 用户、密码与审计 ----------
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.system_db, timeout=30)
+        conn = sqlite3.connect(self.system_db, timeout=30, factory=_CampusConnection)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -1532,18 +1542,26 @@ class CampusRAG:
         use_rerank: bool = False,
         history: list[dict[str, str]] | None = None,
         qa_api=None,
+        on_stage=None,
+        service_catalog=None,
     ) -> dict[str, Any]:
         started_at = time.perf_counter()
+        if on_stage:
+            on_stage(0)
         allowed = self._allowed_groups(actor)
         question = question.strip()
         if not question:
             raise ValueError("问题不能为空。")
         if len(question) > MAX_QUESTION_LENGTH:
             raise ValueError("问题过长，请控制在 500 字以内。")
+        previous = history[-1] if history else None
+        direct = published_reply(question, service_catalog, previous)
         resolved_question = self._resolve_question(question, history)
         clarification = self._clarification_needed(question, bool(history))
+        if on_stage:
+            on_stage(1)
         retrieval_notice = ""
-        if clarification:
+        if direct or clarification:
             retrieval = {"entries": [], "core_terms": [], "rerank_notice": "", "rerank_used": False}
             use_rerank = False
         else:
@@ -1560,10 +1578,19 @@ class CampusRAG:
         selected_entries = retrieval["entries"]
         rerank_notice = retrieval["rerank_notice"]
         use_rerank = retrieval["rerank_used"]
+        if on_stage:
+            on_stage(2)
         generation_notice = retrieval_notice
         answer_model = "制度检索"
 
-        if clarification or not selected_entries:
+        if direct:
+            answer = direct["answer"]
+            sources = [direct["source"]]
+            resolved_question = question
+            retrieval_mode = "policy"
+            answer_model = "已发布制度核验"
+            confidence = 0  # No document ranking or similarity score for policy calculations.
+        elif clarification or not selected_entries:
             sources = []
             confidence = 0
             answer_model = "通用办理参考"
@@ -1659,9 +1686,14 @@ class CampusRAG:
             confidence = round(0.6 * max(values) + 0.4 * sum(values) / len(values))
 
         sources_json = json.dumps(sources, ensure_ascii=False)
-        trust_score, trust_explanation = self._answer_trust(sources, confidence)
+        if direct:
+            trust_score, trust_explanation = 0, "直接读取已发布事项，未使用文档匹配评分。"
+        else:
+            trust_score, trust_explanation = self._answer_trust(sources, confidence)
         if answer_model == "通用办理参考" and sources:
             trust_score, trust_explanation = 0, "以下为办理建议，引用仅供核对，本轮没有可确认的具体校规结论。"
+        if on_stage:
+            on_stage(3)
         latency_ms = max(0, round((time.perf_counter() - started_at) * 1000))
         with self._connect() as conn:
             cursor = conn.execute(
@@ -1873,6 +1905,7 @@ class CampusRAG:
         cases: list[dict[str, Any]],
         retrieval_mode: str = "hybrid",
         use_rerank: bool = False,
+        on_case=None,
     ) -> dict[str, Any]:
         """用人工标注的问题与期望来源评测真实检索链路，不调用生成模型。"""
         self._role(actor)
@@ -1938,6 +1971,8 @@ class CampusRAG:
                 "sources": sources,
                 "error": error,
             })
+            if on_case:
+                on_case(len(details), len(clean_cases))
 
         answer_cases = [item for item in details if item["should_answer"]]
         refusal_cases = [item for item in details if not item["should_answer"]]
@@ -3731,6 +3766,7 @@ class CampusRAG:
     def enroll_activity(self, actor: dict[str, str], activity_id: int) -> None:
         self._role(actor)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             activity = conn.execute(
                 "SELECT * FROM activities WHERE id=? AND status='published'", (activity_id,)
             ).fetchone()
@@ -3738,6 +3774,17 @@ class CampusRAG:
                 raise ValueError("活动不存在或已取消。")
             if datetime.fromisoformat(activity["ends_at"]) < datetime.now():
                 raise ValueError("活动已结束，不能继续报名。")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_meeting'").fetchone():
+                meeting = conn.execute("SELECT plan FROM hub_meeting WHERE activity=?", (activity_id,)).fetchone()
+                if meeting:
+                    if datetime.fromisoformat(activity["starts_at"]) <= datetime.now():
+                        raise ValueError("工作坊已经开始。")
+                    if conn.execute(
+                        "SELECT 1 FROM hub_meeting h JOIN activity_enrollments e ON h.activity=e.activity_id "
+                        "JOIN activities a ON a.id=h.activity WHERE h.plan=? AND e.username=? AND a.status='published'",
+                        (meeting[0], actor["username"])
+                    ).fetchone():
+                        raise ValueError("同一期工作坊限选一场，请先取消原报名。")
             count = conn.execute(
                 "SELECT COUNT(*) FROM activity_enrollments WHERE activity_id=?", (activity_id,)
             ).fetchone()[0]
@@ -4369,7 +4416,8 @@ class CampusRAG:
                 latency_values.append(int(row["latency_ms"]))
             if sources:
                 answered += 1
-                trust_values.append(int(row["trust_score"] or 0))
+                if not sources[0].get("policy_id") and not sources[0].get("candidates"):
+                    trust_values.append(int(row["trust_score"] or 0))
             else:
                 unanswered.append({
                     "question": self._mask_sensitive(question), "created_at": created

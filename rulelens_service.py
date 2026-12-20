@@ -6,6 +6,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 from datetime import datetime, timezone
+from campus_access import REASONS, check_plan, fingerprint
+from campus_funding import check_fund, funds, save_fund, guard
 from rulelens_engine import BOUNDS, compile_ai, compile_local, diff, evaluate, extract, inspect, simulate, test_cases, validate
 ROOT=Path(__file__).parent
 DB=ROOT/'rulelens.db'
@@ -22,7 +24,49 @@ def init():
                    body TEXT NOT NULL, created TEXT NOT NULL)""")
         c.execute("CREATE INDEX IF NOT EXISTS growth_user ON growth_history(owner,id)")
         c.execute("CREATE TABLE IF NOT EXISTS deadlines(policy_id INTEGER PRIMARY KEY, due TEXT NOT NULL)")
+        c.execute('CREATE TABLE IF NOT EXISTS aid_funds(policy_id INTEGER PRIMARY KEY,budget INTEGER,unit INTEGER,"group" TEXT,priority TEXT)')
+        c.execute("CREATE TABLE IF NOT EXISTS visit_plans(policy_id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        c.execute("""CREATE TABLE IF NOT EXISTS visit_feedback(
+            policy_id INTEGER NOT NULL, owner TEXT NOT NULL, reason TEXT NOT NULL,
+            PRIMARY KEY(policy_id,owner))""")
         c.execute("CREATE TABLE IF NOT EXISTS review_notes(application_id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        c.execute("""CREATE TABLE IF NOT EXISTS decisions(
+            application_id INTEGER NOT NULL, stage INTEGER NOT NULL, actor TEXT NOT NULL,
+            accepted INTEGER NOT NULL, note TEXT NOT NULL, created TEXT NOT NULL,
+            PRIMARY KEY(application_id,stage))""")
+        c.execute("CREATE TABLE IF NOT EXISTS corrections(original INTEGER PRIMARY KEY, revised INTEGER UNIQUE NOT NULL)")
+        c.execute("CREATE INDEX IF NOT EXISTS by_applicant ON applications(owner,policy_id,id)")
+        c.execute("CREATE INDEX IF NOT EXISTS by_status ON applications(status,id)")
+
+
+def inbox(c, role, owner):
+    """Only fetch the short labels needed for selection, never every application body."""
+    if role not in ("student", "teacher", "admin"):
+        raise PermissionError("无法查看申请")
+    scope = "WHERE a.owner=?" if role == "student" else ""
+    rows = c.execute(f"""SELECT a.id,a.owner,a.status,a.stage,a.policy_id,p.title,d.due,
+        json_extract(p.body, '$.steps[' || a.stage || ']') AS step,
+        r.new_id, old.original, new.revised, e.note AS reason,
+        NOT EXISTS(SELECT 1 FROM applications b WHERE b.owner=a.owner
+            AND b.policy_id=a.policy_id AND b.id>a.id) AS latest
+        FROM applications a JOIN policies p ON p.id=a.policy_id
+        LEFT JOIN deadlines d ON d.policy_id=a.policy_id
+        LEFT JOIN replacements r ON r.old_id=a.policy_id
+        LEFT JOIN corrections old ON old.revised=a.id
+        LEFT JOIN corrections new ON new.original=a.id
+        LEFT JOIN decisions e ON e.application_id=a.id AND e.stage=a.stage-1 AND e.accepted=0
+        {scope} ORDER BY a.id DESC""", (owner,) if scope else ())
+    today = datetime.now().date().isoformat()
+    result = []
+    for row in rows:
+        item = dict(row)
+        step = row["step"] or ""
+        expected = "teacher" if "辅导员" in step or "教师" in step else "admin"
+        item["can_review"] = row["status"] == "pending" and expected == role
+        item["can_correct"] = bool(role == "student" and row["status"] == "rejected" and row["latest"]
+            and not row["new_id"] and not row["revised"] and (not row["due"] or row["due"] >= today))
+        result.append(item)
+    return result
 
 
 def student_profile(connection, action, owner, data):
@@ -112,6 +156,8 @@ def dispatch(action, d, role, owner):
                     notice = f"当前展示本地规则草案。{reason}。"
             else:
                 p = compile_local(source, title)
+            if d.get("ai") and p.get("mode")=="local" and not notice:
+                notice="检测到分支或例外，已在本机拆解，未将正文发送给模型。"
             result = {"policy": p, "issues": inspect(p), "notice": notice}
             audit(c,owner,"compile",p["mode"])
         elif action=='extract':result={'source':extract(d['filename'],base64.b64decode(d['data'],validate=True))}
@@ -126,10 +172,18 @@ def dispatch(action, d, role, owner):
         elif action=='publish':
             c.execute("BEGIN IMMEDIATE")
             p=validate(d['policy']);
+            from policy_paths import TRIGGER
+            import re
+            if p.get("routes") or re.search(TRIGGER,p["source"]):
+                reference=compile_local(p["source"],p["title"])
+                if any(reference.get(k)!=p.get(k) for k in ("routes","rules","gates","steps","materials","unresolved")):
+                    raise ValueError("制度分支与原文不一致，请重新生成规则。")
             if not d.get('confirm') or inspect(p):raise ValueError('必须人工确认且解决全部检测疑点后才能发布')
             previous = d.get("previous_id")
             if previous is not None:
                 policy(c, previous)
+                if previous in funds(c):
+                    raise ValueError("已发布的资助有独立预算与审批记录，请保留原期并以新名称发布下一期。")
                 if c.execute("SELECT 1 FROM replacements WHERE old_id=?", (previous,)).fetchone():
                     raise ValueError("此版本已更新，请重新选择当前版本")
             p['reviewed']=True;cur=c.execute('INSERT INTO policies(title,body,created) VALUES(?,?,?)',(p['title'],json.dumps(p,ensure_ascii=False),now()));result={'id':cur.lastrowid};audit(c,owner,'publish',cur.lastrowid)
@@ -138,12 +192,63 @@ def dispatch(action, d, role, owner):
                 if due < datetime.now().date():
                     raise ValueError("截止日期不能早于今天。")
                 c.execute("INSERT INTO deadlines VALUES(?,?)", (cur.lastrowid, due.isoformat()))
+            if d.get("fund") is not None:
+                if not d.get("deadline") or d.get("confirm_fund") is not True or fingerprint(p)!=d.get("fund_source"):
+                    raise ValueError("请核对资助金额、原文版本和截止日。")
+                if c.execute("SELECT 1 FROM aid_funds f JOIN policies p ON p.id=f.policy_id WHERE p.title=?",(p["title"],)).fetchone():
+                    raise ValueError("已有同名资助，请勿重复建立预算。新一期请在标题注明学期。")
+                save_fund(c,cur.lastrowid,check_fund(d["fund"]))
+                audit(c,owner,"fund_publish",cur.lastrowid)
+            if d.get("visit") is not None:
+                if not d.get("deadline") or not d.get("confirm_visit"):
+                    raise ValueError("请明确截止日期，并单独确认线下安排。")
+                if fingerprint(p)!=d.get("visit_source"):
+                    raise ValueError("试办后制度已更改，请用最新版本再试办。")
+                plan=check_plan(d["visit"])
+                c.execute("INSERT INTO visit_plans VALUES(?,?)",(cur.lastrowid,json.dumps(plan,ensure_ascii=False)))
+                audit(c,owner,"visit_publish",cur.lastrowid)
             if previous is not None:
                 c.execute("INSERT INTO replacements VALUES (?, ?)", (previous, cur.lastrowid))
         elif action=='catalog':
-            result = [{"id": r["id"], "title": r["title"], "policy": json.loads(r["body"]), "due":r["due"]}
-                      for r in c.execute("""SELECT p.*,d.due FROM policies p LEFT JOIN deadlines d
-                      ON p.id=d.policy_id WHERE p.id NOT IN (SELECT old_id FROM replacements) ORDER BY p.id DESC""")]
+            budgets=funds(c)
+            result = [{"id": r["id"], "title": r["title"], "policy": json.loads(r["body"]), "due":r["due"],
+                       **({"fund":budgets[r["id"]]} if r["id"] in budgets else {}),
+                       **({"visit":json.loads(r["schedule"])} if r["schedule"] else {})}
+                      for r in c.execute("""SELECT p.*,d.due,v.body AS schedule FROM policies p LEFT JOIN deadlines d
+                      ON p.id=d.policy_id LEFT JOIN visit_plans v ON p.id=v.policy_id
+                      WHERE p.id NOT IN (SELECT old_id FROM replacements) ORDER BY p.id DESC""")]
+        elif action=="visit_feedback":
+            if role!="student" or not owner:
+                raise PermissionError("只能更新本人的反馈。")
+            key=int(d["id"])
+            reason=d.get("reason")
+            c.execute("BEGIN IMMEDIATE")
+            if reason=="":
+                c.execute("DELETE FROM visit_feedback WHERE policy_id=? AND owner=?",(key,owner))
+            else:
+                if reason not in REASONS:
+                    raise ValueError("请选择一种办理困难。")
+                valid=c.execute("""SELECT 1 FROM visit_plans v JOIN deadlines d ON d.policy_id=v.policy_id
+                    WHERE v.policy_id=? AND v.policy_id NOT IN (SELECT old_id FROM replacements)
+                    AND d.due>=?""",(key,datetime.now().date().isoformat())).fetchone()
+                if not valid:
+                    raise ValueError("安排已变更或过期，请重新选择业务。")
+                c.execute("INSERT OR REPLACE INTO visit_feedback VALUES(?,?,?)",(key,owner,reason))
+            result=True
+        elif action=="visit_counts":
+            if role!="admin":
+                raise PermissionError("仅管理员可以查看汇总。")
+            result=[dict(row) for row in c.execute("""SELECT policy_id,reason,COUNT(*) AS n FROM visit_feedback
+                    WHERE policy_id NOT IN (SELECT old_id FROM replacements)
+                    GROUP BY policy_id,reason ORDER BY n DESC,policy_id DESC""")]
+        elif action=="visit_mine":
+            if role!="student" or not owner:
+                raise PermissionError("仅本人可以查看反馈处理情况。")
+            result=[dict(row) for row in c.execute("""WITH RECURSIVE versions(original,current,reason) AS (
+                SELECT policy_id,policy_id,reason FROM visit_feedback WHERE owner=?
+                UNION ALL SELECT original,r.new_id,reason FROM versions v JOIN replacements r ON r.old_id=v.current)
+                SELECT original,current,reason,p.title FROM versions JOIN policies p ON p.id=current
+                WHERE current NOT IN (SELECT old_id FROM replacements) ORDER BY original DESC""",(owner,))]
         elif action == "updates":
             if role != "student":
                 raise PermissionError("仅学生可查看自己的政策更新")
@@ -160,24 +265,71 @@ def dispatch(action, d, role, owner):
             if c.execute("SELECT 1 FROM applications WHERE policy_id=? AND owner=? AND status='pending'",
                          (int(d["id"]), owner)).fetchone():
                 raise ValueError("你已有同一业务的待审批申请，请查看申请进度。")
+            original = d.get("original")
+            if original is not None:
+                last = c.execute("""SELECT id,status FROM applications
+                    WHERE owner=? AND policy_id=? ORDER BY id DESC LIMIT 1""",
+                    (owner, int(d["id"]))).fetchone()
+                if not last or last["id"] != original or last["status"] != "rejected":
+                    raise ValueError("只能补正本人该事项最近一次退回的申请。")
             p=policy(c,d['id']); profile=d['profile']; materials=d.get('materials',[])
+            guard(c,d["id"],owner)
             if evaluate(p,profile)['status']!='pass':raise ValueError('预审未通过或资料不足')
             if not all(m in materials for m in p['materials']):raise ValueError('材料尚未齐全')
             cur=c.execute('INSERT INTO applications(policy_id,owner,profile,materials,created) VALUES(?,?,?,?,?)',(int(d['id']),owner,json.dumps(profile),json.dumps(materials,ensure_ascii=False),now()));result={'id':cur.lastrowid};audit(c,owner,'submit',cur.lastrowid)
             if d.get("review"):
                 c.execute("INSERT INTO review_notes VALUES(?,?)",
                           (result["id"], json.dumps(d["review"], ensure_ascii=False)))
+            if original is not None:
+                c.execute("INSERT INTO corrections VALUES(?,?)", (original, result["id"]))
+        elif action == "pending_id":
+            if role != "student":
+                raise PermissionError("仅学生可查询本人的待审申请")
+            row = c.execute("SELECT id FROM applications WHERE owner=? AND policy_id=? AND status='pending'",
+                            (owner,int(d["id"]))).fetchone()
+            return row["id"] if row else None
+        elif action == "inbox":
+            result = inbox(c, role, owner)
+        elif action == "detail":
+            if role not in ("student", "teacher", "admin"):
+                raise PermissionError("无法查看申请")
+            row = c.execute("""SELECT a.*,p.title,p.body,n.body AS review
+                FROM applications a JOIN policies p ON p.id=a.policy_id
+                LEFT JOIN review_notes n ON n.application_id=a.id
+                WHERE a.id=? AND (? != 'student' OR a.owner=?)""",
+                (int(d["id"]),role,owner)).fetchone()
+            if not row:
+                raise PermissionError("无法查看这份申请。")
+            result = dict(row)
+            result["history"] = [dict(r) for r in c.execute(
+                "SELECT stage,accepted,note,created FROM decisions WHERE application_id=? ORDER BY stage", (row["id"],))]
         elif action=='applications':
+            if role not in ("student", "teacher", "admin"):
+                raise PermissionError("无法查看申请")
             result=[dict(r) for r in c.execute('SELECT a.*,p.title,p.body,n.body AS review FROM applications a JOIN policies p ON p.id=a.policy_id LEFT JOIN review_notes n ON n.application_id=a.id WHERE (? != "student" OR a.owner=?) ORDER BY a.id DESC',(role,owner))]
         elif action=='approve':
             if role not in ('teacher','admin'):raise PermissionError('无审核权限')
+            c.execute("BEGIN IMMEDIATE")
             r=c.execute('SELECT * FROM applications WHERE id=?',(int(d['id']),)).fetchone()
             if not r or r['status']!='pending':raise ValueError('申请不可操作')
+            if d.get("stage", r["stage"]) != r["stage"]:
+                raise ValueError("审批节点已变化，请刷新。")
             p=policy(c,r['policy_id']); expected='teacher' if '辅导员' in p['steps'][r['stage']] or '教师' in p['steps'][r['stage']] else 'admin'
             if role!=expected:raise PermissionError('当前审批节点不属于此角色')
+            note = str(d.get("note") or "").strip()
+            if type(d.get("accept")) is not bool:
+                raise ValueError("请选择审核结果。")
+            if not d["accept"] and not note:
+                raise ValueError("请写明退回原因，告诉学生具体要改什么。")
+            if len(note) > 300:
+                raise ValueError("审批意见请控制在 300 字以内。")
             stage=r['stage']+1; status='rejected' if not d.get('accept') else 'approved' if stage>=len(p['steps']) else 'pending'
+            if status=="approved":
+                guard(c,r["policy_id"],r["owner"])
             updated=c.execute('UPDATE applications SET stage=?,status=? WHERE id=? AND stage=? AND status="pending"',(stage,status,r['id'],r['stage']))
             if updated.rowcount != 1: raise ValueError('申请已由其他人处理，请刷新')
+            c.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?)",
+                      (r["id"],r["stage"],owner,int(d["accept"]),note,now()))
             result={'status':status};audit(c,owner,'approve',r['id'])
         elif action=='audit':result=[dict(r) for r in c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 200')]
         else:raise ValueError('未知操作')

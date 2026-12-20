@@ -3,7 +3,34 @@
     --campus-line: #d9ddd3;
     --campus-muted: #536359;
 }
+.st-key-personal_action,.st-key-personal_agenda{
+    background:#fffef9; border:1px solid #dce3d9!important; border-radius:17px!important;
+    box-shadow:0 3px 12px #203e3606;padding:16px 19px!important;
+}
+.st-key-personal_action h4,.st-key-personal_agenda h4{color:#1b493c;padding-top:0!important}
+.st-key-personal_action h4:before,.st-key-personal_agenda h4:before{
+    content:'';display:inline-block;width:9px;height:9px;border-radius:50%;background:#dd8744;margin-right:9px;
+}
+.st-key-personal_agenda h4:before{background:#2b896e}
+.st-key-personal_agenda [data-testid="stCaptionContainer"] p,
+.st-key-personal_action [data-testid="stCaptionContainer"] p,
+.st-key-path_trail [data-testid="stCaptionContainer"] p{color:#526359!important}
+[data-testid="stExpander"] details {overflow:hidden}
+[data-testid="stExpander"] summary {background:#fffef9!important}
+.st-key-path_trail{padding:5px 8px;background:#eef1e8;border-radius:14px}
 .stMainBlockContainer { max-width: 1240px; padding-top: 1.35rem; }
+.campus-cover {border-radius:24px;background:#153e34;color:white;overflow:hidden;box-shadow:0 14px 34px #193b2814}
+.welcome-copy {padding:21px 27px 24px;background:linear-gradient(125deg,#133b32,#235e4a)}
+.welcome-copy b {font-size:23px;color:#ffe4ac;letter-spacing:2px}
+.welcome-copy p {font-size:14px!important;color:#fdf6e9!important;margin:6px 0 0;line-height:1.6}
+.st-key-signin_card{border-radius:23px!important;background:#fffefa;padding:clamp(18px,2.3vw,34px)!important;
+    box-shadow:0 9px 28px #213e3110;border:1px solid #dce4d9!important}
+.st-key-signin_card .login-panel,.st-key-signin_card .login-intro {margin-bottom:0;padding-bottom:0}
+.st-key-signin_card [data-testid="stCaptionContainer"] p,.st-key-demo_roles p{color:#315046!important}
+.st-key-demo_roles {gap:7px!important}
+.st-key-demo_roles button{background:#e1efe6!important;border:1px solid #cbdfd2!important;border-radius:11px!important}
+.st-key-demo_roles button:hover{background:#d0e6d9!important}
+@media(max-width:700px){.campus-cover>div:first-child{height:100px!important}.welcome-copy{padding:9px 17px}.welcome-copy p{display:none}.welcome-copy b{font-size:17px}}
 [data-testid="stSidebarContent"] { padding-top: .35rem; }
 [data-testid="stSidebar"] .section-kicker { color: #586451; }
 [data-testid="stSidebar"] .user-badge {

@@ -34,6 +34,9 @@ if errorlevel 1 goto :failed
 "%VENV_PY%" -m pip install -r requirements.txt
 if errorlevel 1 goto :failed
 
+echo Offline demo dependencies installed. Models are optional.
+choice /C YN /T 10 /D N /M "Set up optional Ollama models now (large download)"
+if errorlevel 2 goto :complete
 echo [4/5] Checking the local Ollama service...
 where ollama >nul 2>nul
 if errorlevel 1 (
@@ -62,6 +65,7 @@ if errorlevel 1 (
     ollama pull qwen2.5:7b
     if errorlevel 1 goto :failed
 )
+:complete
 echo Setup complete. Run the launch batch file in this folder.
 pause
 exit /b 0

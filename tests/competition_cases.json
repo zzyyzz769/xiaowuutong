@@ -58,10 +58,13 @@
   {
     "name": "二选一",
     "source": "绩点不低于3.5或学分至少40。",
-    "expected": "unknown",
+    "expected": "pass",
     "profile": {
       "gpa": 3.6,
       "credits": 45
     }
-  }
+  },
+  {"name":"仅学分符合","source":"绩点不低于3.5或学分至少40。","expected":"pass","profile":{"gpa":3,"credits":40}},
+  {"name":"两项均不符合","source":"绩点不低于3.5或学分至少40。","expected":"fail","profile":{"gpa":3,"credits":39}},
+  {"name":"第二项未知","source":"绩点不低于3.5或学分至少40。","expected":"unknown","profile":{"gpa":3}}
 ]

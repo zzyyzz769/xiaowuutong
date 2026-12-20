@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 import rulelens_service as service
+from campus_advisor import advisor_probe
 
 TITLE = "科研实践资助（虚拟制度）"
 FLOW = "需提交成绩单和申请表。审批流程：辅导员→教务处。"
@@ -41,6 +42,13 @@ def replay():
         check(f"绩点 {gpa}，学分 {credits}", result["status"], expected)
     application = student("submit", id=old, profile={"gpa":3.5,"credits":40},
                           materials=["成绩单","申请表"])["id"]
+    service.dispatch("approve", {"id":application,"accept":False,"note":"请核对成绩单盖章"},
+                     "teacher", "review-teacher")
+    check("退回原因传达给本人",student("inbox")[0]["reason"],"请核对成绩单盖章")
+    original = application
+    application = student("submit", id=old, original=original, profile={"gpa":3.5,"credits":40},
+                          materials=["成绩单","申请表"])["id"]
+    check("补正与原申请关联",student("inbox")[0]["original"],original)
     first = service.dispatch("approve", {"id":application,"accept":True}, "teacher", "review-teacher")
     check("辅导员审核后待终审", first["status"], "pending")
     check("管理员终审", admin("approve",id=application,accept=True)["status"], "approved")
@@ -50,6 +58,10 @@ def replay():
     check("制度更新后重新试算", (notice["old"],notice["new"]), ("pass","fail"))
     check("保留原审批结论", student("applications")[0]["status"], "approved")
     check("另一学生无法查看本人的更新", service.dispatch("updates", {}, "student", "other"), [])
+    probe = advisor_probe()
+    check("单份模拟制度 · 500 组模板提问的字段和资格核验",
+          sum(r["结果"]=="一致" for r in probe["样本"]),500)
+    print(f"本机规则问答 P95 为 {probe['P95 ms']:.4f} ms。未包含数据库、页面、文档检索或大模型。")
 
 
 if __name__ == "__main__":

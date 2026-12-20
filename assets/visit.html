@@ -1,0 +1,93 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 "Microsoft YaHei",sans-serif;color:#fff;background:transparent}
+.town{background:linear-gradient(110deg,#0d393a,#173040);border-radius:18px;overflow:hidden;position:relative;box-shadow:0 8px 26px #18363c0b}
+.top,.info,.bar,.actions{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.top{padding:14px 18px 2px}strong{font-size:16px}
+small{display:block;color:#b0dbce;font-size:12px}
+button{font:inherit;font-size:13px;cursor:pointer;border-radius:9px;background:#ffffff12;border:1px solid #ffffff38;color:#fff;padding:7px 12px}
+button[aria-pressed=true]{background:#fff3dc;color:#123c38}
+.scene{display:block;width:100%;height:clamp(155px,31vw,266px)}
+.info{padding:4px 20px 12px;justify-content:flex-start;gap:22px;font-size:13px}
+.info span:before{content:'';border-radius:4px;display:inline-block;width:9px;height:9px;background:#5fe4be;margin-right:5px}
+.info span+span:before{background:#ffc479}
+.bar{background:#0002;padding:10px 18px}
+input{flex:1;accent-color:#7be1c9;min-width:50px}
+output{font:600 19px Consolas,monospace;color:#fff1c7}
+@media(max-width:520px){.top{padding:12px}small{display:none}button{font-size:12px;padding:6px 9px}.info{font-size:12px;padding:8px;gap:9px;flex-wrap:wrap}strong{font-size:14px}.bar{padding:8px 12px}}
+.foot{display:none}
+@media(max-width:650px){
+.scene text{font-size:23px}
+.scene g[font-weight] text{font-size:25px}
+.foot{display:block;padding:12px 16px;font-size:13px;line-height:1.85;color:#cce0dd;border-top:1px solid #ffffff18}
+.foot b{color:#ffcf87}
+}
+</style>
+<div class="town">
+<div class="top"><div><strong>截止日 · 两条办事路线</strong><small>同一名模拟学生，只改变接驳需求</small></div>
+<div class="actions"><button id="before">原安排</button><button id="after">调整后</button></div></div>
+<svg class="scene" viewBox="0 0 760 308" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="虚构校园，学生从教室经盖章处到达接驳站，再跨河提交材料">
+ <defs>
+ <pattern id="iso" width="64" height="32" patternUnits="userSpaceOnUse"><path d="M0 0L64 32M64 0L0 32" stroke="#427175" fill="none" stroke-width=".7" opacity=".36"/></pattern>
+ <linearGradient id="water" x1="0" x2="1" y1="1" y2="0"><stop stop-color="#164458"/><stop offset="1" stop-color="#1a5362"/></linearGradient>
+ <g id="block"><path d="M-38 -50L0 -70L38 -50L0 -30Z" fill="#d0dccc"/><path d="M-38 -50L0 -30V0L-38 -20Z" fill="#44797b"/><path d="M38 -50L0 -30V0L38 -20Z" fill="#7da59d"/><path d="M-29 -38L-5 -25M-29 -29L-5 -16M5 -25L30 -38M5 -16L30 -29" stroke="#ffdf98" stroke-width="3" stroke-dasharray="4 3"/><path d="M-24 -51L0 -63L24 -51L0 -39Z" fill="#699394"/></g>
+ <g id="tree"><ellipse rx="10" ry="4" fill="#082329"/><path d="M0 0V-14" stroke="#9ea382" stroke-width="3"/><path d="M0 -38L-11 -10L0 -5L11 -10Z" fill="#348c76"/><path d="M0 -38V-5L11 -10Z" fill="#61bd91"/></g>
+ </defs>
+ <rect width="760" height="308" fill="url(#iso)"/>
+ <path d="M448 -6 Q413 77 498 104T532 206Q468 246 503 315H622Q570 252 629 205T575 59Q530 46 548 -6Z" fill="url(#water)" stroke="#4593a0" stroke-width="1.2"/>
+ <g stroke="#8bc9ca" opacity=".46" fill="none"><path d="M478 46l10 3m25 31l19 5m26 196l14 4m-38-30l12 3m-7-20l10 2m-6-124l14 3"/></g>
+ <g stroke="#264e51" fill="none" stroke-width="24" stroke-linejoin="round"><path d="M-10 252L94 199L187 248L333 176L198 108L390 12M173 107L-40 0M718 115L627 71L764 0M590 313L785 218"/></g>
+ <g opacity=".55"><use href="#block" x="298" y="67"/><use href="#block" x="353" y="94"/><use href="#block" x="712" y="66"/><use href="#block" x="318" y="268"/><use href="#block" x="385" y="239"/><use href="#block" x="78" y="100"/></g>
+ <g><use href="#tree" x="153" y="130"/><use href="#tree" x="267" y="98"/><use href="#tree" x="336" y="127"/><use href="#tree" x="465" y="239"/><use href="#tree" x="440" y="255"/><use href="#tree" x="440" y="293"/><use href="#tree" x="114" y="269"/><use href="#tree" x="138" y="282"/><use href="#tree" x="687" y="276"/><use href="#tree" x="722" y="252"/><use href="#tree" x="736" y="135"/></g>
+ <path d="M480 149H675V181H480Z" fill="#819593" stroke="#b2b9a5" stroke-width="2"/>
+ <path d="M54 165H700" stroke="#0e2128" stroke-width="25" stroke-linecap="round"/>
+ <g stroke-width="2.3" stroke-dasharray="7 6"><path d="M54 159H700" stroke="#5fe4be"/><path d="M54 171H700" stroke="#ffc479"/></g>
+ <use href="#block" x="57" y="146"/><use href="#block" x="229" y="142"/>
+ <use href="#block" x="685" y="143"/><path fill="#eca567" d="M647 93L685 64L723 93L685 113Z"/>
+ <g transform="translate(413 130)"><rect x="-32" y="-19" width="64" height="27" rx="6" fill="#ebbe78"/><path d="M-27 -9H27" stroke="#123b47" stroke-width="10" stroke-dasharray="11 3"/><circle cx="-19" cy="9" r="6" fill="#122932"/><circle cx="19" cy="9" r="6" fill="#122932"/></g>
+ <g fill="#f3f9f5" font-size="18" text-anchor="middle" font-weight="600"><text x="58" y="209">出发</text><text x="228" y="209">取章</text><text x="413" y="209">接驳</text><text x="686" y="209">提交</text></g>
+ <g font-family="Consolas,monospace" font-size="17" fill="#b8ddd5" text-anchor="middle"><text id="stampAt" x="229" y="232"></text><text id="cutAt" x="686" y="232"></text></g>
+ <g id="person0"><circle r="14" fill="#5fe4be" opacity=".25"/><circle r="8" fill="#5fe4be" stroke="#082933" stroke-width="3"/></g>
+ <g id="person1"><circle r="14" fill="#ffc479" opacity=".25"/><rect x="-8" y="-8" width="16" height="16" rx="4" fill="#ffc479" stroke="#082933" stroke-width="3"/></g>
+ </svg>
+<div class="info"><span id="s0"></span><span id="s1"></span></div>
+<div class="bar"><button id="play">播放</button><input id="clock" aria-label="查看办理时间" type="range" step="1"><output id="now"></output></div>
+<div class="foot"><b id="diff"></b><br>切换原安排和调整后，拖动时间查看两次办理分别走到了哪一步。</div>
+</div>
+<script>
+const data=__PAYLOAD__, $=id=>document.getElementById(id), time=t=>String(Math.floor(t/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0');
+const bar=$('clock');let frame=0,routes,config;
+const stop=()=>{cancelAnimationFrame(frame);frame=0;$('play').textContent='播放'};
+function draw(){
+ const t=+bar.value;$('now').textContent=time(t);
+ routes.forEach((a,i)=>{
+  let x=54,note='';
+  if(t<a.stamp){x=54+174*(t-a.start)/(a.stamp-a.start);note='正在取章'}
+  else if(a.stamp>config.stamp){x=228;note='已停止取章'}
+  else if(t<a.arrive){x=228+185*(t-a.stamp)/(a.arrive-a.stamp);note='前往车站'}
+  else if(t<a.depart){x=413;note='还要等 '+(a.depart-t)+' 分钟'}
+  else if(t<a.land){x=413+273*(t-a.depart)/(a.land-a.depart);note='车上'}
+  else{x=686;note=t<a.finish?'正在交材料':a.ok?'按时办结':'错过截止'}
+  $('person'+i).setAttribute('transform','translate('+x+','+(157+i*16)+')');
+  $('s'+i).textContent=(i?'无障碍接驳':'普通接驳')+' · '+note;
+ })
+}
+function swap(k){
+ stop();routes=data[k].paths;config=data[k].rule;
+ ['before','after'].forEach(i=>$(i).setAttribute('aria-pressed',String(i===k)));
+ $('stampAt').textContent=time(config.stamp)+' 止';$('cutAt').textContent=time(config.end)+' 止';
+ const [x,y]=routes;
+ $('diff').textContent=x.stamp>config.stamp?'两次均错过取章时间':('普通接驳 '+time(x.finish)+' 交完 · 无障碍 '+time(y.finish)+' 交完');
+ bar.min=x.start;bar.max=x.stamp>config.stamp?x.stamp:y.finish;
+ bar.value=x.depart===y.depart?x.finish:Math.min(x.land,x.depart+10);draw()
+}
+$('before').onclick=()=>swap('before');$('after').onclick=()=>swap('after');bar.oninput=()=>{stop();draw()};
+$('play').onclick=()=>{
+ if(frame){stop();return}
+ const start=performance.now();$('play').textContent='暂停';
+ const move=now=>{bar.value=+bar.min+Math.floor((now-start)/72);draw();if(+bar.value>=+bar.max)stop();else frame=requestAnimationFrame(move)};
+ frame=requestAnimationFrame(move)
+};
+swap('before')
+</script></html>

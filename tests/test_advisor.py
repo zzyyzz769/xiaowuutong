@@ -81,7 +81,7 @@ class CorrectionTests(unittest.TestCase):
         self.policy = examples()[1]["policy"]
         self.pid = rs.dispatch("publish",{"policy":self.policy,"confirm":True},"admin","manager")["id"]
         self.data = {"id":self.pid, "profile":{"gpa":3.5,"rank":17,"failed":0},
-                     "materials":self.policy["materials"]}
+                     "proof_texts":{"a":"成绩单\n绩点3.5","b":"申请表\n校内模拟"}}
         self.original = self.student("submit",self.data)["id"]
 
     def student(self, action, data=None):

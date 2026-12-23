@@ -21,7 +21,7 @@ class WorkflowTests(unittest.TestCase):
                 policy = call("compile", {"source": service.DEMO}, "admin", "manager")["policy"]
                 policy_id = call("publish", {"policy": policy, "confirm": True}, "admin", "manager")["id"]
                 profile = {"gpa": 3.7, "rank": 15, "failed": 0}
-                data = {"id": policy_id, "profile": profile, "materials": policy["materials"]}
+                data = {"id": policy_id, "profile": profile, "proof_texts":{"a":"成绩单\n绩点3.7","b":"申请表\n校内模拟"}}
                 self.assertEqual(call("evaluate", data, "student", "alice")["status"], "pass")
                 app = {"id": call("submit", data, "student", "alice")["id"], "accept": True}
                 self.assertEqual(call("applications", {}, "student", "bob"), [])

@@ -50,12 +50,12 @@ class GrowthTests(unittest.TestCase):
             publish(today-timedelta(days=1))
         i = publish(today)
         self.assertEqual(len(s.dispatch("catalog",{},"student","alex")),1)
-        data = {"id":i,"profile":g.SAMPLE,"materials":policy["materials"],"review":{"已比较字段":["绩点"]}}
+        data = {"id":i,"profile":g.SAMPLE,"proof_texts":{"a":"成绩单\n绩点3.6","b":"申请表\n模拟"}}
         s.dispatch("submit",data,"student","alex")
         with self.assertRaises(ValueError):
             s.dispatch("submit",data,"student","alex")
         view = s.dispatch("applications",{},"teacher","t")[0]
-        self.assertEqual(json.loads(view["review"]),data["review"])
+        self.assertEqual(json.loads(view["review"]),{"核对材料":policy["materials"],"已比较字段":["绩点"]})
         with patch.object(s,"datetime") as dt:
             dt.now.return_value.date.return_value=today+timedelta(days=1)
             with self.assertRaisesRegex(ValueError,"截止"):

@@ -37,7 +37,8 @@ class Trial(unittest.TestCase):
             self.ids.append(svc.dispatch("publish",data,"admin","admin")["id"])
 
     def submit(self,pid,student):
-        d=dict(id=pid,profile={"rank":42,"hardship":1,"penalty":0},materials=["成绩单","申请表"])
+        d=dict(id=pid,profile={"rank":42,"hardship":1,"penalty":0},
+               proof_texts={"a":"成绩单\n专业排名前42%","b":"申请表\n家庭经济困难，无处分"})
         ident=svc.dispatch("submit",d,"student",student)["id"]
         svc.dispatch("approve",dict(id=ident,accept=True),"teacher","teacher")
         return ident

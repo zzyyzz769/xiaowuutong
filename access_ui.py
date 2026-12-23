@@ -60,7 +60,7 @@ def replay(row, base, alt):
         st.dataframe(rows,hide_index=True,width="stretch")
 
 
-def preview(students, policy, edited, entry, open_page):
+def preview(students, policy, edited, entry, open_page,api=None):
     tag="trial_"+str(entry.get("id",0))+fingerprint(policy)[:12]
     try:
         config=plan_inputs(entry,tag)
@@ -88,6 +88,18 @@ def preview(students, policy, edited, entry, open_page):
     select_key=tag+f'_{goal}_{budget}_{best["mask"]}_{n}_{tuple(config.values())}'
     idx=st.selectbox(f'预算内有 {len(choices)} 种组合，可以换一个试试',range(len(choices)),format_func=label,key=select_key)
     alt=choices[idx]
+    if st.session_state.pop("pilot_pressure",False):st.session_state[tag+"mode"]="压力测试"
+    mode=st.segmented_control("试办视角",["常规试办","压力测试"],required=True,default="常规试办",key=tag+"mode")
+    if mode=="压力测试":
+        from pressure_ui import panel
+        def recheck(fix):
+            limit=max(budget,fix["cost"])
+            st.session_state[tag+"budget"]=limit
+            available=sorted([p for p in result["plans"] if p["cost"]<=limit],key=lambda p:preference(p,equal))
+            k=tag+f'_{goal}_{limit}_{available[0]["mask"]}_{n}_{tuple(config.values())}'
+            st.session_state[k]=next(i for i,p in enumerate(available) if p["mask"]==fix["mask"])
+        panel(result,alt,tag,replay,recheck,api)
+        return
     for col,k,title in zip(st.columns(3),("normal","stepfree","gap"),("普通路线办完","无障碍路线办完","两条路线结果不同")):
         col.metric(title,f'{alt[k]} 人',delta=f'{alt[k]-base[k]:+d} 人',delta_color="inverse" if k=="gap" else "normal")
     other=min(choices,key=lambda p:preference(p,not equal))

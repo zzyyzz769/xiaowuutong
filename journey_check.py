@@ -1,5 +1,6 @@
 """在隔离目录中用 Streamlit 组件测试完成跨角色操作。"""
 import os
+import sys
 from pathlib import Path
 import shutil
 import tempfile
@@ -18,7 +19,7 @@ import rulelens_service
 rulelens_service.DB=p/"rulelens.db"
 
 from campus_demo import seed
-rag=seed(p,include_funds=False)
+rag=seed(p,include_funds="--all-pages" in sys.argv)
 from campus_hub import Hub
 import logging
 logging.disable(logging.WARNING)
@@ -53,22 +54,152 @@ def login(role):
  global app
  app=AppTest.from_file(str(p/'app.py'),default_timeout=60).run()
  write("用户名",role)
- write("密码","Admin@123" if role=="admin" else "Workshop@123")
+ write("密码",{"admin":"Admin@123","counselor":"Counselor@123","student":"Student@123"}[role])
  click("登录")
  assert app.session_state["user"]["username"]==role
  check()
+
+def check_routes():
+ failures=[]
+ counts={}
+ for role in ('student','counselor','admin'):
+    login(role)
+    pages=list(campus_nav.routes(campus_nav.sections(role),role))
+    targets=[(x,'') for x in pages if x!='校园社区']+[('校园社区',sub) for sub in campus_nav.COMMUNITY+(('内容审核',) if role=='admin' else ())]
+    counts[role]=len(targets)
+    for page,sub in targets:
+        try:
+            app.session_state['pending_navigation']=(page,sub)
+            app.run()
+            check()
+            assert app.session_state['active_route']==page
+            if sub:assert pick(app.radio,"社区功能").value==sub
+        except Exception as exc:
+            print('ERROR',role,page,sub,str(exc)[:200],flush=True)
+            failures.append((role,page,sub))
+            login(role)
+    print(role,len(targets),"entries checked",flush=True)
+ assert not failures,failures
+ print(sum(counts.values()),"entries OK",flush=True)
+
+def check_submission():
+ login("student")
+ visit("student","业务目录")
+ pick(app.selectbox,"选择业务").select(1).run()
+ for k,v in (("绩点",3.6),("专业排名百分比",17.),("挂科门数",0.)):
+     pick(app.number_input,k).set_value(v)
+ click("带入申请并核对材料")
+ assert app.session_state["active_route"]=="协同申办"
+ assert pick(app.number_input,"绩点").value==3.6
+ def upload(score):
+     app.file_uploader[0].set_value([("a.txt",f"成绩单\n绩点{score}，专业排名前17%，无挂科".encode(),"text/plain"),
+                                     ("b.txt","申请表\n校内模拟".encode(),"text/plain")]).run()
+     check()
+ def submit(label):
+     tick("我已核对本人信息和材料，确认提交校内模拟审批")
+     app.run();check()
+     assert not pick(app.button,label).disabled
+     click(label)
+ assert pick(app.button,"提交申请").disabled
+ upload(3.2)
+ assert pick(app.button,"提交申请").disabled
+ assert any("不一致" in m.value for m in app.warning)
+ upload(3.6)
+ submit("提交申请")
+ click("体验教师端")
+ assert app.session_state["active_route"]=="申请进度"
+ pick(app.text_area,"审批意见（退回必填）").input("补交清晰的成绩单")
+ click("退回")
+ click("体验学生端")
+ click("按意见补正")
+ assert pick(app.button,"提交补正申请").disabled
+ upload(3.6)
+ submit("提交补正申请")
+ click("体验教师端")
+ click("通过")
+ click("体验管理员端")
+ click("通过")
+ click("体验学生端")
+ rows=rulelens_service.dispatch("inbox",{},"student","student")
+ assert rows[0]["status"]=="approved" and rows[1]["reason"]=="补交清晰的成绩单"
+ assert rows[0]["original"]==rows[1]["id"]
+ print("Manual form, conflict, return, resubmit and approvals OK",flush=True)
+
+def check_links():
+ login("student")
+ visit("student","教务问答")
+ for question in ("我绩点3.4，专业排名前17%，无挂科，能申请校级奖学金吗？","那绩点3.6呢？"):
+     app.chat_input[0].set_value(question).run()
+     check()
+     recent=rag.get_qa_records({"username":"student","role":"student"})[0]
+     assert recent["question"]==question and recent["retrieval_mode"]=="policy"
+     expected="相差 0.1" if "3.4" in question else "3 项信息都符合"
+     assert expected in recent["answer"],recent["answer"]
+ rag.send_private_message({"username":"counselor","role":"counselor"},"student","核对新通知")
+ visit("student","消息中心")
+ click("查看并前往相关页面")
+ assert app.session_state["active_route"]=="校园社区"
+ assert pick(app.radio,"社区功能").value=="站内私信"
+ assert pick(app.selectbox,"选择联系人").value=="counselor"
+ print("Message links OK",flush=True)
+
+def check_import_and_review():
+ from unittest.mock import patch
+ student={"role":"student","username":"student"}
+ admin={"role":"admin","username":"admin"}
+ with patch.object(type(rag.llm),"invoke",side_effect=ConnectionError("offline")):
+    post=rag.create_forum_post(student,"组队","讨论课","一起准备期末报告")
+ assert post["status"]=="review"
+ login("admin")
+ app.session_state["pending_navigation"]=("校园社区","内容审核")
+ app.run()
+ check()
+ app.button(key=f"reject_forum_posts_{post['id']}").click().run()
+ check()
+ assert not any(row["table"]=="forum_posts" and row["id"]==post["id"]
+                for row in rag.get_moderation_queue(admin))
+ visit("admin","文档管理")
+ pick(app.file_uploader,"可一次选择多个 PDF / TXT / DOCX").set_value(
+    [("复验.txt","校内模拟办事规定。请在申请前向辅导员核实材料。".encode(),"text/plain")]).run()
+ check()
+ write("失效日期","2026-02-29")
+ pick(app.button,"导入文档").click().run()
+ assert not app.exception and any("失效日期" in x.value for x in app.error)
+ assert not rag._path("student","复验.txt").exists()
+ group=pick(app.selectbox,"上传到权限分组")
+ group.select("管理员文档").run()
+ check()
+ assert pick(app.button,"仅重试失败文件").disabled
+ pick(app.selectbox,"上传到权限分组").select("学生文档").run()
+ write("失效日期","")
+ with patch.object(type(rag),"_vectorstore",side_effect=ConnectionError("offline")):
+    click("仅重试失败文件")
+ assert not app.session_state["failed_imports"]
+ assert "复验.txt" in rag._keyword_pending("student")
+ assert not rag._path("admin","复验.txt").exists()
+ print("Community review, document retry and keyword search OK",flush=True)
+
+if "--all-pages" in sys.argv:
+ try:
+  check_routes()
+  check_links()
+  check_submission()
+  check_import_and_review()
+ finally:
+  os.chdir(origin)
+  temp.cleanup()
+ raise SystemExit(0)
+
 try:
  app=AppTest.from_file(str(p/'app.py'),default_timeout=60).run()
  check()
  assert not app.session_state["user"]
- click("学生")
- assert pick(app.text_input,"用户名").value=="student"
- assert not app.session_state["user"]
- click("登录")
+ assert all(pick(app.button, label) for label in ("学生端", "教师端", "管理员端", "登录"))
+ click("学生端")
  assert app.session_state["user"]["role"]=="student"
  click("体验管理员端")
  assert app.session_state["user"]["role"]=="admin"
- click("体验辅导员端")
+ click("体验教师端")
  assert app.session_state["user"]["role"]=="counselor"
  print("Login and demo role switches OK",flush=True)
  visit("counselor","我想学")

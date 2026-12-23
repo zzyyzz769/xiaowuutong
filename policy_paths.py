@@ -80,7 +80,7 @@ def compile_paths(source,title,plain):
         for line in re.split(r'[。；;\n]+',source):
             line=line.strip()
             if not line or (line.startswith("《") and line.endswith("》")): continue
-            if re.match(r"^(?:需提交|须提交|材料[：:]|提交材料[：:]|(?:审批流程|办理流程|流程)[：:])",line):
+            if re.match(r"^(?:需提交|须提交|需提供|须提供|申请材料[：:]|材料[：:]|提交材料[：:]|(?:审批流程|办理流程|流程)[：:])",line):
                 q=plain(line,title)
                 if q["unresolved"] or q["rules"] or re.search(r"破格|放宽|除外|不得申请",line):
                     policy["unresolved"].append(line)

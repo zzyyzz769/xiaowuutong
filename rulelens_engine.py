@@ -17,6 +17,16 @@ def num(x):
     if not n.is_finite(): raise ValueError('数字无效')
     return n
 
+WHOLE_FIELDS={"failed","grade","days",*FLAGS}
+
+def valid_input(field,value):
+    try:
+        n=num(value)
+        lo,hi=BOUNDS[field]
+        return lo<=n<=hi and (field not in WHOLE_FIELDS or n==n.to_integral_value())
+    except (ValueError,InvalidOperation,TypeError):
+        return False
+
 def compare(x,op,y):
     x,y=num(x),num(y)
     return {'>=':x>=y,'<=':x<=y,'>':x>y,'<':x<y,'==':x==y,'!=':x!=y}[op]
@@ -44,18 +54,27 @@ def compile_local(source,title=''):
     return compile_basic(source,title)
 
 def compile_basic(source,title=''):
+    from campus_language import normalize_clause
     patterns=[('gpa',r'(?:平均)?绩点'),('rank',r'(?<!德育)(?:专业|学习成绩)?排名(?:百分比)?'),('moral',r'德育排名(?:百分比)?'),('failed',r'挂科(?:门数)?'),('credits',r'(?:已修|累计)?学分'),('grade',r'年级'),('income',r'家庭月收入'),('days',r'提前申请天数')]
     operators={'不得低于':'>=','不低于':'>=','至少':'>=','达到':'>=','须达到':'>=','不得超过':'<=','不超过':'<=','至多':'<=','低于':'<','小于':'<','高于':'>','大于':'>','等于':'==','为':'==','须在前':'<=','在前':'<=','前':'<='}
     rules=[]; unresolved=[]; materials=[]; steps=[]
-    for sentence in re.split(r'[。；;\n]+',source):
-        sentence=sentence.strip()
+    for raw_sentence in re.split(r'[。；;\n]+',source):
+        original=raw_sentence.strip()
+        sentence=normalize_clause(original)
+        start=len(rules)
+        pending=len(unresolved)
         if not sentence: continue
         found=False
         covered = [False] * len(sentence)
         for f,pat in patterns:
-            for m in re.finditer(pat+r'\s*('+ '|'.join(sorted(operators,key=len,reverse=True))+r')\s*(\d+(?:\.\d+)?)\s*%?',sentence):
+            for m in re.finditer(pat+r'\s*('+ '|'.join(sorted(operators,key=len,reverse=True))+r')\s*(\d+(?:[.．]\d+)?)\s*([%％]?)',sentence):
+                if f in ("rank","moral"):
+                    if not m[3] and "百分比" not in m[0]:
+                        continue
+                elif m[3] or "前" in m[1]:
+                    continue
                 covered[m.start():m.end()] = [True] * len(m[0])
-                rules.append({'field':f,'op':operators[m[1]],'value':float(m[2]),'evidence':sentence}); found=True
+                rules.append({'field':f,'op':operators[m[1]],'value':float(m[2].replace("．",".")),'evidence':sentence}); found=True
         for m in re.finditer(r'(?:无挂科|不得挂科|没有挂科)(?:记录)?',sentence):
             covered[m.start():m.end()] = [True] * len(m[0])
             rules.append({'field':'failed','op':'==','value':0,'evidence':sentence}); found=True
@@ -71,6 +90,8 @@ def compile_basic(source,title=''):
         remainder = re.sub(r"[，、,\s]+|并且|且|同时", "", remainder)
         if re.search(r'或|例外|除外|特殊|原则上|之一|任一|豁免|以.*为准|不得同时|否则|但|如果|若|适用|生效|截止',sentence): unresolved.append(sentence)
         elif (not found or remainder) and not (sentence.startswith('《') and sentence.endswith('》')): unresolved.append(sentence)
+        for rule in rules[start:]:rule["evidence"]=original
+        if len(unresolved)>pending:unresolved[-1]=original
     return {'title':title.strip() or source.splitlines()[0][:50],'source':source,'rules':rules,'materials':list(dict.fromkeys(materials)),'steps':steps,'unresolved':unresolved,'mode':'local','reviewed':False}
 
 def compile_ai(source,title,config):
@@ -109,22 +130,21 @@ def evaluate(p,profile):
     rows=[]
     for r in p['rules']:
         v=profile.get(r['field']); status='unknown'
-        if v not in (None,''):
-            try:
-                lo,hi=BOUNDS[r['field']]; n=num(v)
-                if lo<=n<=hi and (r['field'] not in FLAGS or n in (0,1)):
-                    status='pass' if compare(v,r['op'],r['value']) else 'fail'
-            except (ValueError,InvalidOperation,TypeError): pass
+        if valid_input(r['field'],v):
+            status='pass' if compare(v,r['op'],r['value']) else 'fail'
         rows.append({**r,'actual':v,'status':status})
     if p.get("routes"):return decision(p,rows)
     status='unknown' if p.get('unresolved') or not rows else 'fail' if any(x['status']=='fail' for x in rows) else 'unknown' if any(x['status']=='unknown' for x in rows) else 'pass'
     return {'status':status,'rows':rows}
 
 def candidates(field,rules):
-    lo,hi=BOUNDS[field]; vals={num(lo),num(hi)}; delta=Decimal('0.01') if field in ('gpa','rank','moral') else Decimal('1')
+    lo,hi=BOUNDS[field]; vals={num(lo),num(hi)}; delta=Decimal('1') if field in WHOLE_FIELDS else Decimal('0.01')
     for r in rules:
         v=num(r['value']); vals.update(x for x in (v-delta,v,v+delta) if lo<=x<=hi)
     ordered=sorted(vals); vals.update((a+b)/2 for a,b in zip(ordered,ordered[1:]))
+    if field in WHOLE_FIELDS:
+        import math
+        return sorted({num(k) for x in vals for k in (math.floor(x),math.ceil(x)) if lo<=k<=hi})
     return sorted(vals)
 
 def inspect(p):

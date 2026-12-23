@@ -12,6 +12,44 @@ HEADER="匿名编号,角色,任务,人工秒数,校务通秒数,人工成功,校
 TASKS=["查条件","填申请","审制度","选方案"]
 
 
+def trial_kit():
+    """Counterbalanced task sheets. Never prefill outcomes, consent or personal details."""
+    from io import BytesIO
+    from zipfile import ZipFile,ZIP_DEFLATED
+    cases={
+        "查条件":("申请人绩点 3.50，专业前 20%，没有挂科。能否申请？","申请人绩点 3.49，专业前 18%，没有挂科。能否申请？"),
+        "填申请":("表上绩点 3.60，成绩单 3.20，缺少什么处理步骤？","表上绩点 3.60，成绩单 3.60，申请表缺失。能否提交？"),
+        "审制度":("另加一条「绩点低于 3.5」。能直接发布吗？","另加一条「特殊情况由学院决定」。能直接发布吗？"),
+        "选方案":("预算 100 万元，每人 3000 元，342 人合格。最多覆盖几人？还差多少元？","预算 80 万元，每人 3000 元，312 人合格。最多覆盖几人？还差多少元？")}
+    ref="虚构奖学金。绩点不低于3.5。专业排名前20%。无挂科记录。需提交成绩单和申请表。审批流程：辅导员→学院。"
+    instructions="""匿名配对试用。请先征求自愿同意，退出者不录入。不要记录姓名、学号或任何真实材料。
+每人仅使用分配的匿名编号。学生做前两项，教师做后两项。单项任务限时建议 180 秒。
+按分组表交叉顺序完成相同任务的 A、B 两种情形。人工组查下方文字并使用纸笔，系统组使用隔离体验版。
+每次从看到题目开始到口头给出答案为止，含操作时间。未完成记到超时，不得删去失败样本。
+每人每任务一行，成功和答案正确分别填 0 或 1。仅保留同意者，最后一列填是。
+在管理员的申办测试页导入记录。只对双方均完成且正确的配对计算节时，另外报告人数、成功与正确数。
+同一人不重复计入同一类任务。实际记录请在代码仓库外另存，仅分享匿名汇总。"""
+    answers="""查条件 A 刚好满足，仍需审批。B 未满足，绩点少 0.01。
+填申请 A 不能直接提交，需核实并纠正不一致。B 需补申请表。
+审制度 A 条件互相矛盾，应修订。B 缺少可执行条件，需人工解释。
+选方案 A 333 人，差 26000 元。B 266 人，差 136000 元。"""
+    buf=BytesIO()
+    with ZipFile(buf,"w",compression=ZIP_DEFLATED) as z:
+        def write(name,body):z.writestr(name,body.encode("utf-8-sig"))
+        write("试用说明.txt",instructions)
+        write("仅主持人查看的判分表.txt",answers)
+        write("匿名记录.csv",HEADER+"\r\n")
+        groups=["匿名编号,角色,第一次,第二次"]
+        for role,prefix,size in [("学生","S",20),("教师","T",4)]:
+            for i in range(size):
+                order=("人工 A,系统 B","系统 B,人工 A","人工 B,系统 A","系统 A,人工 B")[i%4]
+                groups.append(f"{prefix}{i+1:02d},{role},{order}")
+        write("分组预案_非试用结果.csv","\r\n".join(groups))
+        for i,label in enumerate("AB"):
+            write("任务卡"+label+".txt",ref+"\n\n"+"\n\n".join(k+"　"+v[i] for k,v in cases.items()))
+    return buf.getvalue()
+
+
 def aggregate(raw):
     lines=csv.DictReader(StringIO(raw.lstrip("\ufeff")))
     if lines.fieldnames!=HEADER.split(","):raise ValueError("请按模板填写表头。")
@@ -62,7 +100,7 @@ def independently_check():
 
 def summary():
     return {"type":"合成边界组合，含重合边界，不代表学校准确率","test":independently_check(),
-            "scenarios":[{k:v for k,v in p.items() if k not in ("ids","fund","policy")} for p in
+            "scenarios":[{k:v for k,v in p.items() if k not in ("ids","fund","policy","priority_list")} for p in
                          propose("资助",1000000,3000,1000,30,50,True,"演示")]}
 
 

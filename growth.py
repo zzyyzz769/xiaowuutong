@@ -5,7 +5,7 @@ import json
 import re
 from time import perf_counter
 
-from rulelens_engine import BOUNDS, FIELDS, compare, compile_local, evaluate, extract, num
+from rulelens_engine import BOUNDS, FIELDS, compare, compile_local, evaluate, extract, num, valid_input
 
 
 STATUS = {"pass": "条件已满足", "unknown": "待补资料", "fail": "尚有差距"}
@@ -97,16 +97,35 @@ def read_material(name, content, ocr=None):
     return extract(name, content)
 
 
-def extract_fields(text):
+def extract_fields(text, invalid=None):
+    from campus_language import facts
+    text=facts(text)
+    # Distinguish a missing fact from an explicit but unusable statement.
+    # The latter must not silently inherit a passing value from a saved profile.
+    if invalid is None:
+        invalid=set()
+    text=text.translate(str.maketrans("％．，－","%.,-"))
+    text=re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))","",text)
+    text=re.sub(r"挂(?:科)?了?([一二三四五六七八九十\d]+)门",
+                lambda m:"挂科"+str("零一二三四五六七八九十".index(m[1]) if len(m[1])==1 and not m[1].isdigit() else m[1]),text)
     patterns = {"rank": r"(?<!德育)(?:专业)?排名(?:百分比)?", "gpa": r"绩点|GPA",
                 "moral": "德育排名(?:百分比)?", "failed": "挂科(?:门数)?", "income": "家庭月收入",
                 "grade": "年级", "credits": "学分", "days": "提前(?:申请天数)?"}
     values = {}
     for field, pattern in patterns.items():
-        found = re.findall(rf"(?:{pattern})\s*(?:为|是|在|[:：])?\s*前?\s*(\d+(?:\.\d+)?)(?![\d.]|\s*名)", text, re.I)
-        for value in found:
-            if BOUNDS[field][0] <= float(value) <= BOUNDS[field][1]:
-                values.setdefault(field, set()).add(float(value))
+        for m in re.finditer(rf"(?:{pattern})\s*(?:为|是|在|[:：])?\s*([前第]?)\s*([+-]?\d+(?:\.\d+)?|未知|不确定|不清楚)\s*(万|%|名|位|/|[.]\d)?",text,re.I):
+            prefix,reading,unit=m.groups()
+            if (prefix=="第" or unit in ("名","位","/") or (unit and unit.startswith("."))
+                    or field in ("rank","moral") and unit!="%" and "百分比" not in m[0]
+                    or unit=="万" and field!="income" or unit=="%" and field not in ("rank","moral")
+                    or not valid_input(field,reading)):
+                invalid.add(field)
+                continue
+            value=float(reading)*(10000 if unit=="万" else 1)
+            if valid_input(field,value):
+                values.setdefault(field,set()).add(value)
+            else:
+                invalid.add(field)
     if re.search("无挂科|没有挂科|没挂科", text):
         values.setdefault("failed", set()).add(0)
     for n in re.findall("大([一二三四五])",text):
@@ -115,12 +134,14 @@ def extract_fields(text):
                     ("prize",r"省级(?:及以上|以上)?(?:竞赛)?一等奖")):
         for m in re.finditer(pat,text):
             prev=text[max(0,m.start()-9):m.start()]
-            if re.search("是否|假如|如果|要求|不确定",prev):continue
+            if re.search(r"(是否|假如|如果|要求|不确定)[^,。；]{0,5}$",prev):continue
             if not prev and key=="penalty":continue
-            if re.search(r"(?:未|不属于|不是|没有|无|没|非)(?:被认定为|获得|过|受过|获|有)?$",prev):
+            if re.search(r"(?:未|不属于|不是|没有|无|没|非)(?:被认定为|获得|过|受过|受到|受|获|有)?$",prev):
                 values.setdefault(key,set()).add(0)
-            elif key=="hardship" or re.search(r"有过?$|存在$|受过$|获(?:得)?(?:了)?$",prev):
+            elif key=="hardship" or re.search(r"有过?$|存在$|受[到过]$|获(?:得)?(?:了)?$",prev):
                 values.setdefault(key,set()).add(1)
+    for field in invalid:
+        values.pop(field,None)
     return values
 
 
@@ -128,6 +149,7 @@ def material_agent(policy, texts):
     """Match only document contents. Conflicting numbers are never auto-filled."""
     matches = {}
     readings = {}
+    invalid = set()
     for name, text in texts.items():
         compact = re.sub(r"\s+", "", text)
         if not compact:
@@ -136,14 +158,18 @@ def material_agent(policy, texts):
         for material in sorted(policy["materials"], key=len, reverse=True):
             heading = re.split(r"[\n\r。；，,]", text.strip(), maxsplit=1)[0]
             heading = re.sub(r"\s+", "", heading)[:48]
-            if re.search(r"需提交|请提交|材料清单|附件|缺少|未提供", heading):
+            if re.search(r"需提交|请提交|需上传|需提供|材料清单|附件清单|附件目录|缺少|未提供|待补|未提交|没有|缺失|(?:^|[：:])无|空白模板|示例模板", heading):
                 continue
-            if re.sub(r"\s+", "", material) in heading:
+            if any(other!=material and other in heading and other not in material for other in policy["materials"]):
+                continue
+            label = re.sub(r"\s+", "", material)
+            if label in heading and re.search(r"[\w\u4e00-\u9fff]", compact.split(label,1)[1]):
                 matches.setdefault(material, []).append(name)
                 break
-        for field, numbers in extract_fields(text).items():
+        for field, numbers in extract_fields(text,invalid).items():
             readings.setdefault(field, set()).update(numbers)
-    return {"matches": matches, "readings": {k: sorted(v) for k, v in readings.items()}}
+    return {"matches": matches, "readings": {k: sorted(v) for k, v in readings.items()},
+            "invalid":sorted(invalid)}
 
 
 def search_agent(query, catalog, model=None):
@@ -166,9 +192,13 @@ def search_agent(query, catalog, model=None):
 
 
 def form_agent(policy, profile, query, report, seed=None, origin="校务问答"):
-    requested = extract_fields(query)
+    invalid=set()
+    requested = extract_fields(query,invalid)
     draft = {}
     for field in dict.fromkeys(rule["field"] for rule in policy["rules"]):
+        if field in invalid:
+            draft[field]=(None,"描述中的数值或单位有误，请重新填写")
+            continue
         values = list(requested.get(field, []))
         source = "本次描述"
         if not values and seed and seed.get(field) is not None:
@@ -222,8 +252,9 @@ def suggest_proof(model, policy, texts, report):
 def review_agent(policy, profile, report):
     outcome = evaluate(policy, profile)
     missing = [m for m in policy["materials"] if not report["matches"].get(m)]
-    conflicts = [FIELDS[field] for field, value in profile.items()
-                 if field in report["readings"] and report["readings"][field] != [value]]
+    conflicts = [FIELDS[field] for field in dict.fromkeys(r["field"] for r in policy["rules"])
+                 if field in report.get("invalid",()) or
+                 field in report["readings"] and report["readings"][field] != [profile.get(field)]]
     return {"outcome": outcome, "missing": missing, "conflicts": conflicts,
             "ready": outcome["status"] == "pass" and not missing and not conflicts}
 

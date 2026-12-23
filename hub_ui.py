@@ -49,6 +49,9 @@ def home(user,rag,go,art,quiet):
     h=Hub(rag,user)
     data=snapshot(h)
     board(h,data,art,quiet)
+    from action_ui import desk,month
+    if h.role=="student":month(h,st.session_state.journey,go)
+    desk(h,data,go)
     left,right=st.columns([1.05,1])
     with left:
         with st.container(border=True,key="personal_action"):

@@ -167,7 +167,7 @@ def simulation_sources(catalog, current, baseline):
     return options
 
 
-def simulation_page(run, current, baseline, open_page):
+def simulation_page(run, current, baseline, open_page,api=None):
     if st.session_state.pop("budget_requested",False):
         st.session_state.sim_view="资助方案"
     if st.session_state.pop("visit_requested",False):
@@ -181,6 +181,9 @@ def simulation_page(run, current, baseline, open_page):
         return
     catalog = run("catalog")
     options = simulation_sources(catalog, current, baseline)
+    if st.session_state.pop("pilot_from_desk",False):
+        visit=next((e for e in catalog if e.get("visit")),None)
+        if visit:st.session_state.sim_source=f'已发布 · {visit["title"]}（{visit["id"]}）'
     published_id = st.session_state.pop("sim_published_id", None)
     if st.session_state.pop("sim_draft_requested", False):
         st.session_state.sim_source = next(iter(options))
@@ -199,7 +202,7 @@ def simulation_page(run, current, baseline, open_page):
         entry=next((r for r in catalog if choice==f"已发布 · {r['title']}（{r['id']}）"),{})
         with st.expander("调整资格门槛和模拟人数"):
             proposed,result=simulation_data(old,new)
-        preview(result["students"],new,proposed,entry,open_page)
+        preview(result["students"],new,proposed,entry,open_page,api)
         return
     proposed = campus_simulator(old, new)
     with st.expander("查看条款、材料、审批流程和边界测试的变化"):
@@ -323,7 +326,7 @@ def review_queue(run, role, owner, open_page):
     def title(i):
         row = names[i]
         label = "等待" + row["step"] if row["status"] == "pending" else STATUS[row["status"]]
-        if row[todo]:
+        if (student and row[todo]) or (not student and row[todo] and row["status"]=="pending"):
             label = "可补正" if student else "待我审批"
         who = "" if student else row["owner"] + " · "
         return f"#{i} · {row['title']} · {who}{label}"
@@ -387,7 +390,7 @@ def review_queue(run, role, owner, open_page):
             st.text("　·　".join(FIELDS[k] + " " + display_value(k,v)
                               for k,v in profile.items() if k in FIELDS and isinstance(v,(int,float))))
         if item["can_review"]:
-            with st.form(f"decision_{selected}_{row['stage']}"):
+            with st.form(f"decision_{selected}_{row['stage']}",enter_to_submit=False):
                 note = st.text_area("审批意见（退回必填）", max_chars=300, height=76,
                                     placeholder="例：请补交盖章版成绩单，再核对专业排名。意见将展示给申请人。")
                 with st.container(horizontal=True):
@@ -510,6 +513,9 @@ def show_rulelens(user, api=None, *, page, open_page):
                     bool(title.strip()) and current["title"].strip() != title.strip())
                 if changed:
                     st.warning("正文或名称已修改。请重新生成规则，再发布新版。")
+                elif current["rules"]:
+                    from policy_audit import audit_view
+                    audit_view(current,baseline)
                 with st.expander("检查临界值与缺失信息，查看修订建议"):
                     st.markdown("#### 边界与缺项用例")
                     show_table(run("test", policy=current))
@@ -589,7 +595,7 @@ def show_rulelens(user, api=None, *, page, open_page):
                 if st.session_state.get("sim_published_id") and st.button("模拟刚发布的制度"):
                     open_page("版本沙盘")
         elif page == "版本沙盘":
-            simulation_page(run, current, baseline, open_page)
+            simulation_page(run, current, baseline, open_page,api)
         elif page == "业务目录":
             catalog = run("catalog")
             if not catalog:
@@ -613,16 +619,17 @@ def show_rulelens(user, api=None, *, page, open_page):
             st.caption("输入用于演示的数据。未知字段可以留空。")
             from growth import extract_fields
             values = extract_fields(query)
-            with st.form(f"rules_application_{selected}_{query}"):
+            if policy["materials"]:
+                st.caption("需上传 " + "、".join(policy["materials"]) + "。手动填报后进入材料核对，确认无误再提交。")
+            with st.form(f"rules_application_{selected}_{query}",enter_to_submit=False):
                 fields = dict.fromkeys(rule["field"] for rule in policy["rules"])
                 profile = {}
                 for field in fields:
                     found = values.get(field, set())
                     from growth_ui import number
                     profile[field] = number(field,next(iter(found)) if len(found)==1 else None,f"manual_{selected}_{field}_{query}")
-                materials = [m for m in policy["materials"] if st.checkbox(m)]
                 preview = st.form_submit_button("预审")
-                submit = role == "student" and st.form_submit_button("提交模拟申请", type="primary")
+                submit = role == "student" and st.form_submit_button("带入申请并核对材料", type="primary")
             if preview or submit:
                 result = run("evaluate", id=selected, profile=profile)
                 st.info(STATUS.get(result["status"], result["status"]))
@@ -630,8 +637,9 @@ def show_rulelens(user, api=None, *, page, open_page):
                              "判定": STATUS[row["status"]], "原文依据": row["evidence"]}
                             for row in result["rows"]])
             if submit:
-                result = run("submit", id=selected, profile=profile, materials=materials)
-                st.success(f"申请已提交，编号 {result['id']}。请到「查申请进度」查看。")
+                st.session_state.growth_choice = selected
+                st.session_state.filing_seed = {"pid":selected, "values":profile, "owner":owner, "origin":"手动填报"}
+                open_page("协同申办")
         elif page == "申请进度":
             review_queue(run, role, owner, open_page)
             if role == "student":

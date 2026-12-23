@@ -135,7 +135,10 @@ def launch(plan,key):
         if text:
             ss.budget_text=text
             ss.budget_autoread=True
-    if key=="access":ss.visit_requested=True
+    if key=="access":
+        ss.visit_requested=True
+        ss.pilot_from_desk=True
+        ss.pilot_pressure=any(w in text for w in ("压力测试","排队变长","提前关窗","下雨","延误"))
     if key=="ask" and text:ss.home_question=text
     if key in ("time","audit") and len(plan["steps"])>1:text=""
     ss.hub_input=(target,text)
@@ -178,7 +181,8 @@ def board(h,data,art,quiet):
             ss.path_custom=True
         if kind=="step" and type(i)==int and 0<=i<len(plan["steps"]):
             step=plan["steps"][i]
-            if step=="learn" and plan["room"]=="普通教室":
+            from campus_language import constraints
+            if step=="learn" and plan["room"]=="普通教室" and not constraints(plan["text"])["own"]:
                 room=next((w["room"] for w in data["wishes"] if w["topic"]==plan["topic"]),None)
                 if room:
                     launch(dict(plan,room=room),step)
@@ -191,7 +195,8 @@ def board(h,data,art,quiet):
             ss.journey=fresh
             ss.path_custom=True
             ss.pop("path_cursor",None)
-            if len(fresh["steps"])==1:launch(fresh,fresh["steps"][0])
+            from campus_action import month_request
+            if len(fresh["steps"])==1 and not month_request(fresh):launch(fresh,fresh["steps"][0])
     subtitle="点击步骤即可开始。固定只保存路线、技能类别和设备类型，不保存原话。"
     if same:subtitle="已固定到当前账号。办理状态来自实际记录，每次回到这里都会更新。"
     if draft:subtitle="这是一条示例路线，状态来自当前账号。输入自己的目标，或点上方话题换一条。"

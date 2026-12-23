@@ -46,11 +46,14 @@ def generic_request(text, category):
 
 def question_values(question):
     """An unrecognized change must not silently inherit the previous passing value."""
-    text = re.sub("改为|改成|变为|变成|换成", "为", question)
+    from campus_language import facts
+    text = re.sub("改为|改成|变为|变成|换成", "为", facts(question))
     text = re.sub(r"(?:挂了?|挂科了?)([一二三四五六七八九\d]+)门", lambda m:
                   "挂科" + str("零一二三四五六七八九".index(m[1]) if len(m[1]) == 1 and not m[1].isdigit() else m[1]), text)
-    found = extract_fields(text)
+    invalid=set()
+    found = extract_fields(text,invalid)
     values = {k:next(iter(v)) if len(v)==1 else None for k,v in found.items()}
+    values.update({k:None for k in invalid})
     for field, name in [("rank",r"(?<!德育)排名"),("moral","德育排名"),("gpa","绩点|GPA"),("failed","挂科"),
                         ("grade","年级"),("credits","学分"),("income","家庭月收入"),("days","提前申请天数")]:
         if re.search(rf"(?:{name})\s*(?:为|是|在|[:：])?\s*(?:[第前+-]?\d|未知|不清楚|不确定)", text, re.I):
@@ -95,9 +98,11 @@ def published_reply(question, catalog, previous=None, today=None):
         r"为什么|例外|破格|撤销|取消|评委|学年|往年|去年|进度|在哪|哪里|链接|网站|电话|"
         r"奖学金等级|几等|几次|同时|兼得|补考|重修|申诉|住宿|贷款", question):
         return None
+    from campus_language import facts
+    question=facts(question)
     matches = matching_services(question, catalog)
     carried = {}
-    if not matches and previous and previous.get("retrieval_mode") == "policy":
+    if not matches and previous and previous.get("retrieval_mode") == "policy" and previous.get("sources"):
         # A short follow-up may refine this exact version, never a replacement.
         source = previous["sources"][0]
         stripped = re.sub(r"那|这个|如果|改成|改为|变成|现在|我|想问|请问|是不是|还有|需要|要交|交什么|"
@@ -166,6 +171,9 @@ def published_reply(question, catalog, previous=None, today=None):
         return None
     if detail and detail not in answer and re.search("资格|符合|能申请|可以申请",question):
         answer = detail + "\n" + answer
+    fund=entry.get("fund")
+    if fund and fund["used"]>=fund["budget"]//fund["unit"]:
+        answer="本期资助名额已用完，暂时不能提交。"+answer.replace("，可以准备提交","")
     if expired:
         answer = "本次申请已截止，不能再提交。" + answer.replace("，可以准备提交", "")
     evidence = "\n".join(dict.fromkeys(r["evidence"] for r in policy["rules"]))

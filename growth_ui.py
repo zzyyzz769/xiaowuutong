@@ -311,7 +311,7 @@ def filing(feed, record, student, run, rag, open_page, owner):
         st.text(p["source"])
     st.markdown("#### 02　核对材料")
     st.write("材料清单", "、".join(p["materials"]) or "无")
-    st.caption("仅用脱敏样例。按正文开头的材料名称和文内数值初筛，不核验真伪。提交时仅保存表单和核对摘要，不保存原文件。")
+    st.caption("仅用脱敏样例。每份文件开头写明材料名称，后面附正文。排名请写成百分比，例如“专业排名前 17%”。系统只核对材料名称和可读取的数值，不核验真伪。提交时仅保存表单和核对摘要。")
     ocr = st.checkbox("本机识别图片与扫描件")
     files = st.file_uploader("每份不超过 10 MB", type=["txt","pdf","docx","jpg","jpeg","png"],
                              accept_multiple_files=True, key=f"proof_{pid}", max_upload_size=10)
@@ -396,8 +396,7 @@ def filing(feed, record, student, run, rag, open_page, owner):
     ready = result["ready"] and not errors
     confirmed = st.checkbox("我已核对本人信息和材料，确认提交校内模拟审批", disabled=not ready, key="ok_"+signature)
     if st.button("提交补正申请" if original else "提交申请", type="primary", disabled=not (ready and confirmed)):
-        receipt = run("submit", id=pid, profile=profile, materials=p["materials"], original=original,
-                      review={"核对材料":p["materials"], "已比较字段":[FIELDS[k] for k in profile if k in report["readings"]]})
+        receipt = run("submit", id=pid, profile=profile, proof_texts=texts, original=original)
         st.session_state.focus_application = receipt["id"]
         st.session_state.pop("proof_text_cache", None)
         st.session_state.pop("correction_id", None)
@@ -458,7 +457,7 @@ def graph(feed):
 
 
 def evaluation():
-    from campus_study import HEADER, aggregate, independently_check
+    from campus_study import HEADER, aggregate, independently_check,trial_kit
     with st.expander("新规则压力测试与匿名试用对照",expanded=True):
         if st.button("复验 2430 组分支判断"):
             m=independently_check()
@@ -468,6 +467,7 @@ def evaluation():
             c.metric("误放行",m["unsafe"])
             st.caption("固定模板的 10 组门槛与边界、缺失值组合，含重合边界。对照独立判断逻辑，不能代替陌生制度测试或真实用户试用。")
         st.caption("同一人完成同一类任务的两种方式。编号仅用 S01、T02 等匿名代码，角色填学生或教师。任务选查条件、填申请、审制度或选方案。结果填 0 或 1，同意统计填是。")
+        st.download_button("下载试用包 · 两组任务、分组预案与判分表",trial_kit(),"study-kit.zip","application/zip")
         st.download_button("下载空白配对试用表",("\ufeff"+HEADER+"\r\n").encode(),"study.csv","text/csv")
         study=st.file_uploader("导入匿名试用表，仅在本次页面汇总",type=["csv"],max_upload_size=1)
         if study:

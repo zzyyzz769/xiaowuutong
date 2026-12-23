@@ -13,6 +13,7 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 import uuid
 import urllib.request
@@ -35,6 +36,7 @@ from campus_advisor import published_reply
 
 SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".docx"}
 MAX_FILE_SIZE = 50 * 1024 * 1024
+_import_lock = threading.RLock()
 MAX_QUESTION_LENGTH = 500
 GROUPS = {
     "student": "学生文档",
@@ -45,6 +47,10 @@ ROLE_NAMES = {
     "student": "学生",
     "counselor": "辅导员",
     "admin": "管理员",
+}
+# 内置账号的用户名与权限标识相同。已有账号的密码只从数据库校验。
+INITIAL_PASSWORDS = {
+    "student": "Student@123", "counselor": "Counselor@123", "admin": "Admin@123",
 }
 # 角色可访问的独立知识库。所有检索和原文读取均在此再次校验。
 ROLE_ACCESS = {
@@ -105,6 +111,8 @@ class _CampusConnection(sqlite3.Connection):
 class CampusRAG:
     """校务通本地核心。actor 必须包含 username 和 role。"""
 
+    isolated_demo = False
+
     def __init__(
         self,
         data_dir: str = "data",
@@ -116,7 +124,9 @@ class CampusRAG:
         chunk_size: int = 500,
         chunk_overlap: int = 80,
         reranker_model: str = "BAAI/bge-reranker-base",
+        isolated_demo: bool = False,
     ) -> None:
+        self.isolated_demo = isolated_demo
         self.data_dir = Path(data_dir)
         self.db_dir = Path(db_dir)
         self.system_db = Path(system_db)
@@ -453,6 +463,11 @@ class CampusRAG:
 
         # 老版本数据库原地升级，不清空历史问答、课表或社区数据。
         with self._connect() as conn:
+            # 旧版把人工拒绝与自动拦截都记作 blocked。只迁移有明确人工拒绝记录的私信。
+            conn.execute("""UPDATE private_messages SET status='hidden'
+                WHERE status='blocked' AND 'private_messages/' || id IN (
+                    SELECT resource FROM audit_logs WHERE action='moderation_review' AND detail='blocked'
+                )""")
             migrations = {
                 "qa_records": {
                     "confidence": "INTEGER NOT NULL DEFAULT 0",
@@ -468,6 +483,13 @@ class CampusRAG:
                 },
                 "users": {
                     "must_change_password": "INTEGER NOT NULL DEFAULT 0",
+                    "campus_id": "TEXT NOT NULL DEFAULT ''",
+                    "display_name": "TEXT NOT NULL DEFAULT ''",
+                    "college": "TEXT NOT NULL DEFAULT ''",
+                    "active": "INTEGER NOT NULL DEFAULT 1",
+                    "login_version": "INTEGER NOT NULL DEFAULT 0",
+                    "profile_version": "INTEGER NOT NULL DEFAULT 0",
+                    "last_login": "TEXT NOT NULL DEFAULT ''",
                 },
                 "schedule_entries": {
                     "start_week": "INTEGER NOT NULL DEFAULT 1",
@@ -486,14 +508,12 @@ class CampusRAG:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(username, created_at)"
             )
+            # 旧账号可以不绑定学工号。非空编号唯一，按文本保存前导零。
+            conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_users_campus_id
+                            ON users(campus_id COLLATE NOCASE) WHERE campus_id <> ''""")
 
         # 仅首次运行创建演示账户；修改密码后不会被覆盖。
-        defaults = (
-            ("student", "student", "Student@123"),
-            ("counselor", "counselor", "Counselor@123"),
-            ("admin", "admin", "Admin@123"),
-        )
-        for username, role, password in defaults:
+        for username, password in INITIAL_PASSWORDS.items():
             with self._connect() as conn:
                 exists = conn.execute(
                     "SELECT 1 FROM users WHERE username = ?", (username,)
@@ -502,9 +522,9 @@ class CampusRAG:
                 salt, digest, iterations = self._hash_password(password)
                 with self._connect() as conn:
                     conn.execute(
-                        "INSERT INTO users (username, role, salt, password_hash, iterations, created_at,"
-                        " must_change_password) VALUES (?, ?, ?, ?, ?, ?, 1)",
-                        (username, role, salt, digest, iterations, self._now()),
+                        "INSERT OR IGNORE INTO users (username, role, salt, password_hash, iterations, created_at,"
+                        " must_change_password) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (username, username, salt, digest, iterations, self._now(), int(not self.isolated_demo)),
                     )
 
     @staticmethod
@@ -531,10 +551,100 @@ class CampusRAG:
                 (self._now(), username, role, action, resource, detail[:2000]),
             )
 
+    @staticmethod
+    def _check_account(conn, actor, *, admin=False):
+        row = conn.execute(
+            "SELECT role, active, login_version FROM users WHERE username=?",
+            (actor.get("username"),),
+        ).fetchone()
+        if (not row or not row["active"] or row["role"] != actor.get("role")
+                or row["login_version"] != actor.get("login_version", 0)
+                or (admin and row["role"] != "admin")):
+            raise PermissionError("账号状态或权限已变更，请重新登录。")
+
+    def check_session(self, actor):
+        # 未携带登录版本的旧网页，在升级后重新核验一次身份。
+        if "login_version" not in actor:
+            raise PermissionError("请重新登录。")
+        with self._connect() as conn:
+            self._check_account(conn, actor)
+
+    def account_list(self, actor, query=""):
+        """管理员专用。通讯录仍然只使用公开用户名与角色。"""
+        with self._connect() as conn:
+            self._check_account(conn, actor, admin=True)
+            term = query.strip()[:64]
+            rows = conn.execute("""
+                SELECT username, role, campus_id, display_name, college, active,
+                       created_at, last_login, profile_version
+                FROM users
+                WHERE instr(lower(username),lower(?)) OR instr(lower(campus_id),lower(?))
+                   OR instr(lower(display_name),lower(?)) OR instr(lower(college),lower(?))
+                ORDER BY username=? DESC, campus_id=? COLLATE NOCASE DESC,
+                         created_at DESC, username LIMIT 101
+            """, (term,)*6)
+            return [dict(row) for row in rows]
+
+    def save_account(self, actor, username, *, campus_id="", display_name="", college="",
+                     role=None, password=None, revision=None, active=True):
+        """新增或修改账号。用户名作为历史记录的关联键，身份也不允许在编辑时变更。"""
+        username = username.strip()
+        number = campus_id.strip()
+        name, college = display_name.strip(), college.strip()
+        creating = revision is None
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_account(conn, actor, admin=True)
+            if type(active) is not bool:
+                raise ValueError("账号状态无效。")
+            if number and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,23}", number):
+                raise ValueError("学号或工号需为 3 至 24 位字母、数字、下划线或短横线，以字母或数字开头。")
+            if len(name) > 32 or len(college) > 48 or not (name + college).isprintable():
+                raise ValueError("请核对姓名和学院。姓名不超过 32 字，学院不超过 48 字。")
+            if number and conn.execute("""
+                SELECT 1 FROM users WHERE username=? COLLATE NOCASE
+                OR (campus_id<>'' AND campus_id=? COLLATE NOCASE AND username<>?)
+            """, (number, number, username)).fetchone():
+                raise ValueError("学号或工号已被使用，或与用户名重复。")
+            if creating:
+                if role not in ("student", "counselor") or not active:
+                    raise ValueError("只可新增学生或辅导员账号。")
+                if not re.fullmatch(r"[a-z][a-z0-9_]{2,23}", username):
+                    raise ValueError("请以小写字母开头，含 3 至 24 位小写字母、数字或下划线。")
+                if not isinstance(password, str) or not 10 <= len(password) <= 100 or not password.strip():
+                    raise ValueError("临时密码需要 10 至 100 位，不能全为空格。")
+                if number.lower() == username or conn.execute("""
+                    SELECT 1 FROM users WHERE username=? COLLATE NOCASE
+                    OR (campus_id<>'' AND campus_id=? COLLATE NOCASE)
+                """, (username, username)).fetchone():
+                    raise ValueError("用户名已存在或与学工号重复。")
+                conn.execute("""INSERT INTO users
+                    (username,role,salt,password_hash,iterations,created_at,must_change_password,
+                     campus_id,display_name,college) VALUES (?,?,?,?,?,?,1,?,?,?)""",
+                    (username,role,*self._hash_password(password),self._now(),number,name,college))
+                action = "create_" + role
+            else:
+                row = conn.execute("SELECT role, active, profile_version FROM users WHERE username=?",
+                                   (username,)).fetchone()
+                if not row or type(revision) is not int or row["profile_version"] != revision:
+                    raise ValueError("资料已被其他窗口更新，请刷新后重试。")
+                if row["role"] == "admin" or role is not None or password is not None:
+                    raise PermissionError("此处不能修改管理员、身份或密码。")
+                if not active and self.isolated_demo and username in INITIAL_PASSWORDS:
+                    raise ValueError("独立体验需要保留三端演示账号。")
+                changed = row["active"] != active
+                conn.execute("""UPDATE users SET campus_id=?,display_name=?,college=?,active=?,
+                    profile_version=profile_version+1,login_version=login_version+?
+                    WHERE username=?""", (number,name,college,active,int(changed),username))
+                action = ("enable_account" if active else "disable_account") if changed else "edit_account"
+            conn.execute("""INSERT INTO audit_logs (created_at,username,role,action,resource,detail)
+                            VALUES (?,?,'admin',?,?,'')""",
+                         (self._now(),actor["username"],action,username))
+
     def initial_accounts(self):
-        defaults = {"admin": "Admin@123", "student": "Student@123", "counselor": "Counselor@123"}
+        defaults = INITIAL_PASSWORDS
         with closing(self._connect()) as conn:
-            rows = conn.execute("SELECT username, salt, iterations, password_hash FROM users WHERE username IN ('admin','student','counselor')")
+            rows = conn.execute("SELECT username, salt, iterations, password_hash FROM users WHERE active=1 AND username IN ('admin','student','counselor')")
             return {row["username"]: defaults[row["username"]] for row in rows
                     if hmac.compare_digest(row["password_hash"], hashlib.pbkdf2_hmac(
                         "sha256", defaults[row["username"]].encode(), bytes.fromhex(row["salt"]),
@@ -543,9 +653,26 @@ class CampusRAG:
     def authenticate(self, username: str, password: str) -> dict[str, Any] | None:
         username = username.strip()
         if not username or not password:
-            raise ValueError("请输入完整的用户名和密码。")
+            raise ValueError("请输入完整的账号和密码。")
         now = datetime.now().astimezone()
         with self._connect() as conn:
+            # 两种登录名共用原账号的锁定计数，业务表和日志不使用学工号。
+            row = conn.execute("""SELECT * FROM users WHERE username=?
+                OR (campus_id<>'' AND campus_id=? COLLATE NOCASE)""", (username, username)).fetchone()
+            login = username
+            username = row["username"] if row else "unknown:" + hashlib.sha256(login.encode()).hexdigest()
+            candidate = ""
+            if row:
+                candidate = hashlib.pbkdf2_hmac(
+                    "sha256", password.encode("utf-8"), bytes.fromhex(row["salt"]),
+                    int(row["iterations"]),
+                ).hex()
+            conn.execute("BEGIN IMMEDIATE")
+            # 计算密码摘要时不持有写锁。提交前重新读取停用、绑定和密码状态。
+            if row:
+                row = conn.execute("""SELECT * FROM users WHERE username=? AND
+                    (username=? OR (campus_id<>'' AND campus_id=? COLLATE NOCASE))""",
+                                   (username, login, login)).fetchone()
             attempt = conn.execute(
                 "SELECT * FROM login_attempts WHERE username=?", (username,)
             ).fetchone()
@@ -557,23 +684,11 @@ class CampusRAG:
                 attempt = None
             if attempt and now - datetime.fromisoformat(attempt["updated_at"]) >= timedelta(minutes=5):
                 attempt = None
-            row = conn.execute(
-                "SELECT * FROM users WHERE username = ?", (username,)
-            ).fetchone()
-
-        valid = False
-        role = "unknown"
-        if row:
-            role = row["role"]
-            candidate = hashlib.pbkdf2_hmac(
-                "sha256", password.encode("utf-8"), bytes.fromhex(row["salt"]),
-                int(row["iterations"]),
-            ).hex()
-            valid = hmac.compare_digest(candidate, row["password_hash"])
-
-        with self._connect() as conn:
+            role = row["role"] if row else "unknown"
+            valid = bool(row and row["active"] and hmac.compare_digest(candidate, row["password_hash"]))
             if valid:
                 conn.execute("DELETE FROM login_attempts WHERE username=?", (username,))
+                conn.execute("UPDATE users SET last_login=? WHERE username=?", (self._now(),username))
             else:
                 failures = int(attempt["failures"]) + 1 if attempt else 1
                 locked_until = (
@@ -587,35 +702,31 @@ class CampusRAG:
                 )
 
         self._audit(
-            username or "空用户名", role,
+            username if row else "未知账号", role,
             "login_success" if valid else "login_failed",
             detail="本地账号密码登录",
         )
-        if not valid:
+        if not valid or not row:
             return None
-        default_passwords = {
-            "student": "Student@123", "counselor": "Counselor@123", "admin": "Admin@123",
-        }
         must_change = bool(row["must_change_password"])
-        if username == "admin" and role == "admin" and password == default_passwords["admin"]:
-            must_change = False
-        elif password == default_passwords.get(username):
-            must_change = True
-            with self._connect() as conn:
-                conn.execute(
-                    "UPDATE users SET must_change_password=1 WHERE username=?", (username,)
-                )
-        return {"username": username, "role": role, "must_change_password": must_change}
+        if password == INITIAL_PASSWORDS.get(username):
+            must_change = not (username == role and (self.isolated_demo or role == "admin"))
+        return {"username": username, "role": role, "must_change_password": must_change,
+                "login_version": row["login_version"]}
 
     def change_password(
-        self, actor: dict[str, str], old_password: str, new_password: str
+        self, actor: dict[str, Any], old_password: str, new_password: str
     ) -> None:
         username = actor["username"]
         self._role(actor)
+        if self.isolated_demo and username in INITIAL_PASSWORDS:
+            raise ValueError("三个演示账号使用固定密码。")
         if len(new_password) < 8:
             raise ValueError("新密码至少需要 8 个字符。")
         if new_password == old_password:
             raise ValueError("新密码不能与原密码相同。")
+        if new_password == INITIAL_PASSWORDS.get(username):
+            raise ValueError("请勿使用内置账号的初始密码。")
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM users WHERE username = ?", (username,)
@@ -632,11 +743,16 @@ class CampusRAG:
             raise ValueError("原密码不正确。")
         salt, digest, iterations = self._hash_password(new_password)
         with self._connect() as conn:
-            conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_account(conn, actor)
+            updated = conn.execute(
                 "UPDATE users SET salt = ?, password_hash = ?, iterations = ?,"
-                " must_change_password = 0 WHERE username = ?",
-                (salt, digest, iterations, username),
+                " must_change_password = 0, login_version=login_version+1 WHERE username = ? AND password_hash=?",
+                (salt, digest, iterations, username, row["password_hash"]),
             )
+            if not updated.rowcount:
+                raise PermissionError("密码已变更，请重新登录。")
+        actor["login_version"] = row["login_version"] + 1
         self._audit(username, actor["role"], "change_password")
 
     # ---------- 文档加载与单文档索引 ----------
@@ -854,6 +970,52 @@ class CampusRAG:
         )
         return path.name
 
+    def import_document(self, actor, group, filename, content, *, use_ocr=False,
+                        progress=None, **metadata):
+        """同名文档导入失败时恢复原件和版本。向量暂不可用时仍可按关键词查新版本。"""
+        self._require_admin(actor)
+        path = self._path(group, filename)
+        key = (group, path.name)
+        with _import_lock:
+            previous = path.read_bytes() if path.exists() else None
+            with closing(self._connect()) as conn:
+                prior = conn.execute(
+                    "SELECT * FROM document_meta WHERE group_name=? AND filename=?", key
+                ).fetchone()
+            try:
+                self.save_document(actor, group, path.name, content)
+                if progress:
+                    progress(1)
+                self.set_document_metadata(actor, group, path.name, **metadata)
+                if progress:
+                    progress(2)
+                count = self.index_document(actor, group, path.name, use_ocr,
+                                            allow_keyword_fallback=True)
+                return path.name, count
+            except Exception:
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                elif not path.exists() or path.read_bytes() != previous:
+                    path.write_bytes(previous)
+                with closing(self._connect()) as conn, conn:
+                    if prior is None:
+                        conn.execute("DELETE FROM document_meta WHERE group_name=? AND filename=?", key)
+                    else:
+                        marks = ",".join("?" for _ in prior)
+                        conn.execute(f"INSERT OR REPLACE INTO document_meta VALUES ({marks})", tuple(prior))
+                self._audit(actor["username"], actor["role"], "import_rollback", "/".join(key), "导入未完成")
+                raise
+
+    def _save_keyword_chunks(self, group, filename, chunks):
+        with closing(self._connect()) as conn, conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS keyword_pending (group_name TEXT, filename TEXT, chunks TEXT, PRIMARY KEY(group_name, filename))")
+            conn.execute("INSERT OR REPLACE INTO keyword_pending VALUES (?, ?, ?)",
+                         (group, filename, json.dumps([[doc.page_content, doc.metadata]
+                          for doc in chunks], ensure_ascii=False)))
+        self._chunk_cache.pop(group, None)
+        self._bm25_cache.pop(group, None)
+        return -len(chunks)
+
     def index_document(
         self, actor: dict[str, str], group: str, filename: str, use_ocr: bool = False,
         *, allow_keyword_fallback: bool = False,
@@ -870,13 +1032,22 @@ class CampusRAG:
                 "doc_id": f"{group}/{filename}",
                 "chunk": index,
             })
-        store = self._vectorstore(group)
-        # 重建前保留旧向量；新增失败时直接写回旧向量，避免 embedding 服务故障也不丢索引。
-        previous = store.get(
-            where={"source": filename},
-            include=["documents", "metadatas", "embeddings"],
-        )
-        store.delete(where={"source": filename})
+        if not chunks:
+            raise ValueError("未提取到可搜索的正文，请检查文件或启用文字识别。")
+        try:
+            store = self._vectorstore(group)
+            # 重建前保留旧向量；新增失败时写回旧向量。
+            previous = store.get(
+                where={"source": filename},
+                include=["documents", "metadatas", "embeddings"],
+            )
+            store.delete(where={"source": filename})
+        except Exception:
+            if not allow_keyword_fallback:
+                raise
+            self._audit(actor["username"], actor["role"], "index_pending",
+                        f"{group}/{filename}", "暂用关键词检索")
+            return self._save_keyword_chunks(group, filename, chunks)
         try:
             if chunks:
                 for start in range(0, len(chunks), 32):
@@ -903,15 +1074,7 @@ class CampusRAG:
             self._audit(actor["username"], actor["role"], "index_rollback",
                         f"{group}/{filename}", rollback_note)
             if allow_keyword_fallback:
-                with closing(self._connect()) as conn, conn:
-                    conn.execute("CREATE TABLE IF NOT EXISTS keyword_pending (group_name TEXT, filename TEXT, chunks TEXT, PRIMARY KEY(group_name, filename))")
-                    conn.execute("INSERT OR REPLACE INTO keyword_pending VALUES (?, ?, ?)",
-                                 (group, filename, json.dumps([
-                                     [doc.page_content, doc.metadata] for doc in chunks
-                                 ], ensure_ascii=False)))
-                self._chunk_cache.pop(group, None)
-                self._bm25_cache.pop(group, None)
-                return -len(chunks)
+                return self._save_keyword_chunks(group, filename, chunks)
             raise RuntimeError(f"重建失败，{rollback_note}：{exc}") from exc
         self._clear_keyword_pending(group, filename)
         self._chunk_cache.pop(group, None)
@@ -953,7 +1116,8 @@ class CampusRAG:
         if not value:
             return ""
         try:
-            date.fromisoformat(value)
+            if date.fromisoformat(value).isoformat() != value:
+                raise ValueError
         except ValueError as exc:
             raise ValueError(f"{label}必须使用 YYYY-MM-DD 格式。") from exc
         return value
@@ -1596,6 +1760,18 @@ class CampusRAG:
             answer_model = "通用办理参考"
             if clarification:
                 answer = practical_advice(question) + "\n\n" + clarification
+            elif re.search(r"绩点|GPA|排名|挂科|学分|资格|符合|能否申请|能申请|够不够|"
+                           r"是否有机会|能不能|有希望|几率|概率", resolved_question, re.I):
+                # 没有可核对的制度时，不能把个人条件交给通用回答猜测资格。
+                category = next((word for word in ("奖学金", "助学金", "优秀学生", "转专业", "缓考")
+                                 if word in resolved_question), "")
+                titles = [row["title"] for row in (service_catalog or [])
+                          if category and category in row["title"]]
+                answer = "目前没有查到能核验这次申请的条款，暂时无法判断是否达标。\n"
+                if titles:
+                    answer += "可以核验的相关事项有" + "、".join(f"《{name}》" for name in titles[:3])
+                    answer += "。如果其中一项就是你要办的，请带上完整名称再问一次。不同项目的条件不能混用。\n"
+                answer += practical_advice(resolved_question)
             else:
                 advice = practical_advice(resolved_question)
                 try:
@@ -2415,7 +2591,7 @@ class CampusRAG:
             "赌博或色情引流": r"博彩下注|赌场网址|裸聊|色情服务",
         }
         soft_patterns = {
-            "包含站外联系方式或引流": r"加我微信|微信群|qq群|扣扣| telegram|whatsapp",
+            "包含站外联系方式或引流": r"加我微信|微信群|qq群|扣扣|telegram|whatsapp",
             "包含链接，需要人工确认用途": r"https?://|www\.",
             "包含手机号，请注意个人信息": r"(?<!\d)1[3-9]\d{9}(?!\d)",
         }
@@ -2430,18 +2606,13 @@ class CampusRAG:
             prompt = f"""你是校园内容安全审核员。只根据文本判断风险，不评价观点是否讨喜。
 第一行只能输出“通过”“复核”或“拦截”。
 第二行用20字以内说明原因。广告、诈骗、严重辱骂、色情赌博和校外引流需要复核或拦截；正常求助、课程讨论和批评意见应通过。
-文本：{text[:3000]}
+文本：{text}
 """
             try:
                 raw = str(self.llm.invoke(prompt)).strip()
                 first = raw.splitlines()[0] if raw else ""
-                ai_status = ""
-                if re.search(r"^(?:审核结果[:：]\s*)?拦截", first):
-                    ai_status = "blocked"
-                elif re.search(r"^(?:审核结果[:：]\s*)?复核", first):
-                    ai_status = "review"
-                elif re.search(r"^(?:审核结果[:：]\s*)?通过", first):
-                    ai_status = "visible"
+                result = re.sub(r"^审核结果[:：]\s*", "", first.strip()).rstrip("。.")
+                ai_status = {"通过": "visible", "拦截": "blocked", "复核": "review"}.get(result)
                 if ai_status:
                     ai_used = True
                     rank = {"visible": 0, "review": 1, "blocked": 2}
@@ -2450,9 +2621,14 @@ class CampusRAG:
                     if len(raw.splitlines()) > 1 and raw.splitlines()[1].strip():
                         reasons.append("本地审核：" + raw.splitlines()[1].strip()[:100])
                 else:
-                    notice = "本地审核返回格式不完整，已使用规则结果。"
-            except Exception as exc:
-                notice = f"本地 AI 审核暂不可用，已使用规则结果：{exc}"
+                    notice = "本地审核结果无法确认"
+            except Exception:
+                notice = "本地审核暂不可用"
+            if not ai_used:
+                if status == "visible":
+                    status = "review"
+                reasons.append(notice)
+                notice = "管理员复核通过后才会公开，无需重复提交。"
         return {
             "status": status, "reason": "；".join(dict.fromkeys(reasons)),
             "ai_used": ai_used, "notice": notice,
@@ -2527,7 +2703,7 @@ class CampusRAG:
         self._role(actor)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT username, role FROM users WHERE username != ? ORDER BY role, username",
+                "SELECT username, role FROM users WHERE active=1 AND username != ? ORDER BY role, username",
                 (actor["username"],),
             ).fetchall()
         return [{"username": row["username"], "role": row["role"],
@@ -2692,16 +2868,16 @@ class CampusRAG:
         ]
         with self._connect() as conn:
             for table, field, kind, content_sql, user_field in sources:
-                condition = "<> 'delivered'" if table == "private_messages" else "<> 'visible'"
+                condition = "IN ('review', 'blocked')"
                 reason_field = "moderation_reason" if table in {"forum_posts", "forum_comments", "mood_posts", "private_messages"} else "risk_reason"
                 rows = conn.execute(
                     f"SELECT id, {user_field} AS author, {content_sql} AS content,"
                     f" {field} AS status, {reason_field} AS reason, created_at"
-                    f" FROM {table} WHERE {field} {condition} ORDER BY id DESC LIMIT 30"
+                    f" FROM {table} WHERE {field} {condition} ORDER BY id LIMIT 30"
                 ).fetchall()
                 for row in rows:
                     result.append({"type": kind, "table": table, **dict(row)})
-        return sorted(result, key=lambda item: item["created_at"], reverse=True)[:150]
+        return sorted(result, key=lambda item: item["created_at"])
 
     def review_moderation_item(
         self, actor: dict[str, str], table: str, item_id: int, approve: bool
@@ -2712,7 +2888,7 @@ class CampusRAG:
             "forum_comments": ("status", "visible", "hidden"),
             "market_items": ("risk_status", "visible", "hidden"),
             "mood_posts": ("status", "visible", "hidden"),
-            "private_messages": ("status", "delivered", "blocked"),
+            "private_messages": ("status", "delivered", "hidden"),
         }
         if table not in settings:
             raise ValueError("不支持的审核对象。")
@@ -2725,7 +2901,12 @@ class CampusRAG:
             ).fetchone()
             if not item:
                 raise ValueError("审核对象不存在。")
-            conn.execute(f"UPDATE {table} SET {field}=? WHERE id=?", (value, item_id))
+            changed = conn.execute(
+                f"UPDATE {table} SET {field}=? WHERE id=? AND {field} IN ('review','blocked')",
+                (value, item_id),
+            )
+            if not changed.rowcount:
+                raise ValueError("该内容已处理，无法重复复核。")
         self._audit(actor["username"], actor["role"], "moderation_review", f"{table}/{item_id}", value)
         kind_names = {
             "forum_posts": "帖子", "forum_comments": "评论", "market_items": "二手商品",
@@ -2882,7 +3063,7 @@ class CampusRAG:
         if recipient == actor["username"]:
             raise ValueError("不能给自己发送私信。")
         with self._connect() as conn:
-            if not conn.execute("SELECT 1 FROM users WHERE username=?", (recipient,)).fetchone():
+            if not conn.execute("SELECT 1 FROM users WHERE username=? AND active=1", (recipient,)).fetchone():
                 raise ValueError("收件人不存在。")
         # 私信采用实时规则风控，避免把私人内容额外交给生成模型；命中项进入管理员复核队列。
         moderation = self._moderate_content(content, use_ai=False)
@@ -2920,13 +3101,15 @@ class CampusRAG:
             params.extend([actor["username"], peer, peer, actor["username"]])
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM private_messages WHERE {where} ORDER BY id ASC LIMIT 500", params
+                f"SELECT * FROM private_messages WHERE {where} ORDER BY id DESC LIMIT 500", params
             ).fetchall()
-            conn.execute(
-                "UPDATE private_messages SET read_at=? WHERE recipient=? AND read_at IS NULL AND status='delivered'",
-                (self._now(), actor["username"]),
+            now = self._now()
+            conn.executemany(
+                "UPDATE private_messages SET read_at=? WHERE id=? AND recipient=? AND read_at IS NULL AND status='delivered'",
+                [(now, row["id"], actor["username"]) for row in rows
+                 if row["recipient"] == actor["username"] and not row["read_at"]],
             )
-        return [dict(row) for row in rows]
+        return [dict(row) for row in reversed(rows)]
 
     def get_message_peers(self, actor: dict[str, str]) -> list[dict[str, Any]]:
         self._role(actor)
@@ -3772,12 +3955,17 @@ class CampusRAG:
             ).fetchone()
             if not activity:
                 raise ValueError("活动不存在或已取消。")
-            if datetime.fromisoformat(activity["ends_at"]) < datetime.now():
+            start=datetime.fromisoformat(activity["starts_at"])
+            end=datetime.fromisoformat(activity["ends_at"])
+            if start.tzinfo:
+                start=start.astimezone().replace(tzinfo=None)
+                end=end.astimezone().replace(tzinfo=None)
+            if end <= datetime.now():
                 raise ValueError("活动已结束，不能继续报名。")
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_meeting'").fetchone():
                 meeting = conn.execute("SELECT plan FROM hub_meeting WHERE activity=?", (activity_id,)).fetchone()
                 if meeting:
-                    if datetime.fromisoformat(activity["starts_at"]) <= datetime.now():
+                    if start <= datetime.now():
                         raise ValueError("工作坊已经开始。")
                     if conn.execute(
                         "SELECT 1 FROM hub_meeting h JOIN activity_enrollments e ON h.activity=e.activity_id "
@@ -3785,6 +3973,11 @@ class CampusRAG:
                         (meeting[0], actor["username"])
                     ).fetchone():
                         raise ValueError("同一期工作坊限选一场，请先取消原报名。")
+            if conn.execute("SELECT 1 FROM activity_enrollments WHERE activity_id=? AND username=?",
+                            (activity_id,actor["username"])).fetchone():
+                raise ValueError("你已经报名过该活动。")
+            from campus_plans import require_free
+            require_free(conn,self,actor["username"],start,end)
             count = conn.execute(
                 "SELECT COUNT(*) FROM activity_enrollments WHERE activity_id=?", (activity_id,)
             ).fetchone()[0]
@@ -3820,6 +4013,34 @@ class CampusRAG:
         if status not in {"published", "cancelled"}:
             raise ValueError("未知活动状态。")
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            activity=conn.execute("SELECT * FROM activities WHERE id=?",(activity_id,)).fetchone()
+            if not activity:
+                raise ValueError("活动不存在。")
+            if status=="published" and activity["status"]!="published":
+                from campus_plans import require_free
+                start=datetime.fromisoformat(activity["starts_at"])
+                end=datetime.fromisoformat(activity["ends_at"])
+                if start.tzinfo:
+                    start=start.astimezone().replace(tzinfo=None)
+                    end=end.astimezone().replace(tzinfo=None)
+                if end<=datetime.now():
+                    raise ValueError("活动已结束，请重新安排时间后发布。")
+                meeting=None
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name='hub_meeting'").fetchone():
+                    meeting=conn.execute("SELECT * FROM hub_meeting WHERE activity=?",(activity_id,)).fetchone()
+                    conflict=conn.execute("""SELECT 1 FROM activities a LEFT JOIN hub_meeting h ON h.activity=a.id
+                        WHERE a.status='published' AND datetime(a.starts_at)<datetime(?) AND datetime(a.ends_at)>datetime(?)
+                        AND (a.location=? OR h.lecturer=?)""",
+                        (activity["ends_at"],activity["starts_at"],activity["location"],meeting["lecturer"] if meeting else None)).fetchone()
+                    if conflict:
+                        raise ValueError("该场地或讲师已有其他安排，不能直接恢复。")
+                for (name,) in conn.execute("SELECT username FROM activity_enrollments WHERE activity_id=?",(activity_id,)):
+                    if meeting and conn.execute("""SELECT 1 FROM hub_meeting h JOIN activities a ON a.id=h.activity
+                        JOIN activity_enrollments e ON a.id=e.activity_id
+                        WHERE h.plan=? AND e.username=? AND a.status='published'""",(meeting["plan"],name)).fetchone():
+                        raise ValueError("已有报名者改选了同一期其他场次，请先核对名单。")
+                    require_free(conn,self,name,start,end,private=True)
             cursor = conn.execute("UPDATE activities SET status=? WHERE id=?", (status, activity_id))
         if cursor.rowcount == 0:
             raise ValueError("活动不存在。")
@@ -4127,16 +4348,26 @@ class CampusRAG:
         buffer = io.BytesIO()
         with tempfile.TemporaryDirectory(prefix="campus_backup_") as temp:
             db_copy = Path(temp) / "campus_system.db"
-            with self._connect() as source, sqlite3.connect(db_copy) as target:
+            rule_db = self.system_db.with_name("rulelens.db")
+            rule_copy = Path(temp) / "rulelens.db"
+            with self._connect() as source, closing(sqlite3.connect(db_copy)) as target:
                 source.backup(target)
-            with sqlite3.connect(db_copy) as check:
-                if check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise ValueError("数据库完整性检查未通过，已停止备份。")
+            if rule_db.exists():
+                with closing(sqlite3.connect(rule_db)) as source, closing(sqlite3.connect(rule_copy)) as target:
+                    source.backup(target)
+            else:
+                from rulelens_service import init
+                init(rule_copy)
+            for copy in (db_copy, rule_copy):
+                with closing(sqlite3.connect(copy)) as check:
+                    if check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                        raise ValueError("数据库完整性检查未通过，已停止备份。")
             with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
                 archive.writestr("manifest.json", json.dumps({
-                    "format": "xiaowutong-local-backup", "version": 1, "created_at": self._now(),
+                    "format": "xiaowutong-local-backup", "version": 2, "created_at": self._now(),
                 }, ensure_ascii=False, indent=2))
                 archive.write(db_copy, "campus_system.db")
+                archive.write(rule_copy, "rulelens.db")
                 for root, archive_root in (
                     (self.data_dir, "data"), (self.db_dir, "chroma_db")
                 ):
@@ -4150,9 +4381,11 @@ class CampusRAG:
         self._audit(actor["username"], actor["role"], "backup_create")
         return buffer.getvalue()
 
-    def restore_full_backup(self, actor: dict[str, str], content: bytes) -> None:
+    def restore_full_backup(self, actor: dict[str, str], content: bytes) -> int:
         """校验后恢复完整备份；任何替换失败都会尝试回滚到恢复前状态。"""
         self._require_admin(actor)
+        if self.isolated_demo:
+            raise PermissionError("不能将备份恢复到临时演示库。")
         if len(content) > 1024 * 1024 * 1024:
             raise ValueError("备份文件不能超过 1 GB。")
         temp_root = Path(tempfile.mkdtemp(
@@ -4162,6 +4395,7 @@ class CampusRAG:
         rollback = temp_root / "rollback"
         stage.mkdir()
         rollback.mkdir()
+        keep_recovery = False
         try:
             try:
                 archive = zipfile.ZipFile(io.BytesIO(content))
@@ -4171,29 +4405,55 @@ class CampusRAG:
                 members = [item for item in archive.infolist() if not item.is_dir()]
                 if len(members) > 200000 or sum(item.file_size for item in members) > 2 * 1024**3:
                     raise ValueError("备份内文件过多或解压后超过 2 GB。")
+                seen = set()
                 for item in members:
                     name = item.filename
                     path = PurePosixPath(name)
                     if (
                         "\\" in name or name.startswith("/") or ".." in path.parts
+                        or ":" in name or path.as_posix()!=name or name.casefold() in seen
+                        or any(part.endswith((" ", ".")) for part in path.parts)
                         or not name or any(ord(char) < 32 for char in name)
                         or ((item.external_attr >> 16) & 0o170000) == 0o120000
                     ):
                         raise ValueError(f"备份包含不安全路径：{name}")
                     allowed = (
-                        name in {"campus_system.db", "manifest.json"}
+                        name in {"campus_system.db", "rulelens.db", "manifest.json"}
                         or name.startswith("data/") or name.startswith("chroma_db/")
                     )
                     if not allowed:
                         raise ValueError(f"备份包含不允许的内容：{name}")
+                    seen.add(name.casefold())
                     target = stage.joinpath(*path.parts)
+                    if not target.resolve().is_relative_to(stage.resolve()):
+                        raise ValueError("备份目录无效。")
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(item) as source, target.open("wb") as destination:
                         shutil.copyfileobj(source, destination)
+            manifest_file = stage / "manifest.json"
+            if not manifest_file.is_file():
+                raise ValueError("备份缺少版本清单。")
+            manifest=json.loads(manifest_file.read_text("utf8"))
+            if not isinstance(manifest,dict) or manifest.get("format")!="xiaowutong-local-backup" or manifest.get("version") not in (1,2):
+                raise ValueError("备份格式或版本不支持。")
+            version=manifest["version"]
+            rules=stage / "rulelens.db"
+            if version==2:
+                if not rules.is_file():
+                    raise ValueError("本版备份缺少制度与申请数据库，未修改现有数据。")
+                with closing(sqlite3.connect(rules)) as check:
+                    if check.execute("PRAGMA integrity_check").fetchone()[0]!="ok":
+                        raise ValueError("制度数据库损坏，未修改现有数据。")
+                    for table,columns in {"policies":"id,title,body","applications":"id,policy_id,owner,status,stage",
+                                          "decisions":"application_id,stage,note","review_notes":"application_id,body",
+                                          "aid_funds":"policy_id,budget,unit","growth_history":"owner,body"}.items():
+                        check.execute(f"SELECT {columns} FROM {table} LIMIT 0")
+            elif rules.exists():
+                raise ValueError("备份版本和内容不符。")
             restored_db = stage / "campus_system.db"
             if not restored_db.exists():
                 raise ValueError("备份缺少 campus_system.db。")
-            with sqlite3.connect(restored_db) as conn:
+            with closing(sqlite3.connect(restored_db)) as conn:
                 if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise ValueError("备份数据库损坏，未修改现有数据。")
                 try:
@@ -4205,55 +4465,47 @@ class CampusRAG:
             if not admin_row or admin_row[0] != "admin":
                 raise ValueError("备份中必须保留当前管理员账户，避免恢复后无法登录。")
 
-            targets = (self.system_db, self.data_dir, self.db_dir)
             stage_sources = {
                 self.system_db: stage / "campus_system.db",
                 self.data_dir: stage / "data",
                 self.db_dir: stage / "chroma_db",
             }
-            for target in targets:
-                saved = rollback / target.name
-                if target.exists():
-                    if target.is_dir():
-                        shutil.copytree(target, saved)
-                    else:
-                        shutil.copy2(target, saved)
+            if version==2:
+                stage_sources[self.system_db.with_name("rulelens.db")]=rules
+            for target,source in stage_sources.items():
+                if target in (self.db_dir,self.data_dir):
+                    source.mkdir(exist_ok=True)
+                elif any(Path(str(target)+suffix).exists() for suffix in ("-wal","-shm","-journal")):
+                    raise ValueError("数据库正在写入，请停止其他操作后再恢复。")
             self._vectorstores.clear()
             self._chunk_cache.clear()
             self._bm25_cache.clear()
+            changed=[]
             try:
-                for target in targets:
-                    source = stage_sources[target]
+                for index,(target,source) in enumerate(stage_sources.items()):
+                    saved=rollback/str(index)
                     if target.exists():
-                        if target.is_dir():
-                            shutil.rmtree(target)
-                        else:
-                            target.unlink()
-                    if source.exists():
-                        if source.is_dir():
-                            shutil.copytree(source, target)
-                        else:
-                            shutil.copy2(source, target)
-                    elif target != self.system_db:
-                        target.mkdir(parents=True, exist_ok=True)
+                        target.rename(saved)
+                    changed.append((target,saved,source))
+                    source.rename(target)
+                self._init_system_db()
+                self._audit(actor["username"], actor["role"], "backup_restore")
             except Exception:
-                for target in targets:
-                    saved = rollback / target.name
-                    if target.exists():
-                        if target.is_dir():
-                            shutil.rmtree(target)
-                        else:
-                            target.unlink()
-                    if saved.exists():
-                        if saved.is_dir():
-                            shutil.copytree(saved, target)
-                        else:
-                            shutil.copy2(saved, target)
+                for target,saved,source in reversed(changed):
+                    try:
+                        if target.exists():
+                            target.rename(source)
+                        if saved.exists():
+                            saved.rename(target)
+                    except OSError:
+                        keep_recovery=True
+                if keep_recovery:
+                    raise RuntimeError(f"部分文件被占用，恢复前的副本已保留在 {rollback}。请停止使用并核对。")
                 raise
-            self._init_system_db()
-            self._audit(actor["username"], actor["role"], "backup_restore")
+            return version
         finally:
-            shutil.rmtree(temp_root, ignore_errors=True)
+            if not keep_recovery:
+                shutil.rmtree(temp_root, ignore_errors=True)
 
     # ---------- 历史、CSV 与审计查询 ----------
 

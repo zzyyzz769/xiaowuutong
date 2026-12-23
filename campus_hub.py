@@ -19,6 +19,7 @@ SKILLS = ["剪辑","字幕","策划","拍摄","设计","口语","写作","编程
 ROOMS = ["普通教室","电脑机房","手机实操","线上交流"]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS hub_journey(user TEXT PRIMARY KEY, spec TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS hub_alerts(user TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hub_wish(
  user TEXT, topic TEXT, room TEXT, monday TEXT, mask INTEGER, created TEXT,
  PRIMARY KEY(user,topic,room,monday));
@@ -76,6 +77,9 @@ def slots(mask):
 
 
 def understand(text):
+    from campus_language import constraints
+    prefs=constraints(text)
+    text=prefs["positive"]
     topic = next((k for k,v in TOPICS.items() if re.search(v,text,re.I)), "")
     room = ("电脑机房" if re.search("机房|电脑|PC",text,re.I) else "手机实操" if "手机" in text
             else "线上交流" if "线上" in text else "普通教室")
@@ -92,6 +96,10 @@ def understand(text):
         if re.search(pattern,text):
             route = p
             break
+    if room=="电脑机房" and prefs["own"]:
+        room="普通教室"
+    if (prefs["no_course"] and route=="我想学") or (prefs["solo"] and route in ("校园出题","技能互助")):
+        route="教务问答"
     return {"topic":topic,"room":room,"route":route,
             "beginner":bool(re.search("没学过|从零|不会|新手|零基础",text))}
 
@@ -150,9 +158,9 @@ class Hub:
             self._verify(c)
 
     def _verify(self,c):
-        row = c.execute("SELECT role FROM users WHERE username=?",(self.name,)).fetchone()
-        if not row or row[0] != self.role:
+        if self.name != self.user["username"] or self.role != self.user["role"]:
             raise PermissionError("账号或身份已变更，请重新登录。")
+        self.rag._check_account(c, self.user)
 
     @contextmanager
     def tx(self, *roles):
@@ -168,13 +176,7 @@ class Hub:
                       [(u,"校园协作",title[:120],body[:900],page,self.rag._now()) for u in set(users)])
 
     def add_student(self, username, password):
-        need(re.fullmatch(r"[a-z][a-z0-9_]{2,23}",username),"请用小写字母开头，含 3 至 24 位小写字母、数字或下划线。")
-        need(10 <= len(password) <= 100,"临时密码需要 10 至 100 位。")
-        with self.tx("admin") as c:
-            need(not c.execute("SELECT 1 FROM users WHERE username=?",(username,)).fetchone(),"账号已存在。")
-            c.execute("INSERT INTO users(username,role,salt,password_hash,iterations,created_at,must_change_password) VALUES(?,'student',?,?,?,?,1)",
-                      (username,*self.rag._hash_password(password),self.rag._now()))
-        self.rag._audit(self.name,self.role,"create_student",username)
+        self.rag.save_account(self.user, username, role="student", password=password)
 
     def wish(self,topic,room,monday,mask,consent):
         need(consent and 0 < mask <= 7,"请先确认自愿登记并选择能参加的时段。")
@@ -284,8 +286,8 @@ class Hub:
         need(start<finish and start.date()==finish.date(),"请填写同一天的有效起止时间。")
         with self.tx() as c:
             args = (clean(title),start.isoformat(),finish.isoformat(),place[:120],note[:800],self.name)
-            need(not c.execute("SELECT 1 FROM hub_agenda WHERE user=? AND start<? AND finish>? AND id!=?",
-                (self.name,args[2],args[1],key or -1)).fetchone(),"与已保存的个人安排冲突，请重新选择。")
+            from campus_plans import require_free
+            require_free(c,self.rag,self.name,start,finish,key)
             if key is not None:
                 need(c.execute("UPDATE hub_agenda SET title=?,start=?,finish=?,place=?,note=? WHERE user=? AND id=?",
                                (*args,key)).rowcount,"日程已变更。")
@@ -307,8 +309,8 @@ class Hub:
             previous=None
             for a,b,title,place in blocks:
                 need(a<b and (not previous or a>=previous),"步骤的时间顺序发生冲突。")
-                need(not c.execute("SELECT 1 FROM hub_agenda WHERE user=? AND start<? AND finish>?",
-                                   (self.name,b.isoformat(),a.isoformat())).fetchone(),"日程已变更，本次路线没有写入。")
+                from campus_plans import require_free
+                require_free(c,self.rag,self.name,a,b)
                 c.execute("INSERT INTO hub_agenda(user,title,start,finish,place,note) VALUES(?,?,?,?,?,?)",
                          (self.name,clean(title),a.isoformat(),b.isoformat(),clean(place),note))
                 previous=b
@@ -515,7 +517,10 @@ class Hub:
             peers={u:v for u,v in self.peers(c).items() if v["visible"]}
             need(0<=slot<3 and monday==week(monday) and span(monday,slot)[0]>datetime.now(),"请选择未来时段。")
             need(any(p==people and mask & (1<<slot) for p,mask in cycles(peers,self.name)),"技能或时间已变更，请重新匹配。")
-            start=span(monday,slot)[0].isoformat()
+            from campus_plans import require_free
+            instant=span(monday,slot)[0]
+            require_free(c,self.rag,self.name,instant,instant+timedelta(hours=1))
+            start=instant.isoformat()
             for row in c.execute("SELECT info FROM hub_object WHERE kind='exchange'"):
                 d=json.loads(row[0])
                 need(d["start"]!=start or d["status"]=="已取消" or not set(people).intersection(d["people"]),
@@ -536,6 +541,9 @@ class Hub:
                 need(self.name not in d["agreed"] and start>datetime.now(),"已经确认或时间已过。")
                 d["agreed"].append(self.name)
                 if set(d["agreed"])==set(d["people"]):
+                    from campus_plans import require_free
+                    for who in d["people"]:
+                        require_free(c,self.rag,who,start,start+timedelta(hours=1),private=who!=self.name)
                     d["status"]="已约定"
             elif action=="完成":
                 need(d["status"]=="已约定" and self.name not in d["done"] and start+timedelta(hours=1)<=datetime.now(),

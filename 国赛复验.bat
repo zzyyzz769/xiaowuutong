@@ -10,6 +10,7 @@ if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
 if not exist ".venv\Scripts\python.exe" goto :done
 %PY% -X utf8 -m unittest discover -s tests || goto :failed
 %PY% -X utf8 journey_check.py || goto :failed
+%PY% -X utf8 journey_check.py --all-pages || goto :failed
 :done
 echo Completed. Full interaction tests require the project virtual environment.
 pause

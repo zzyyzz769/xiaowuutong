@@ -41,13 +41,13 @@ def replay():
         result = student("evaluate", id=old, profile={"gpa":gpa,"credits":credits})
         check(f"绩点 {gpa}，学分 {credits}", result["status"], expected)
     application = student("submit", id=old, profile={"gpa":3.5,"credits":40},
-                          materials=["成绩单","申请表"])["id"]
+                          proof_texts={"a":"成绩单\n绩点3.5 学分40","b":"申请表\n校内模拟"})["id"]
     service.dispatch("approve", {"id":application,"accept":False,"note":"请核对成绩单盖章"},
                      "teacher", "review-teacher")
     check("退回原因传达给本人",student("inbox")[0]["reason"],"请核对成绩单盖章")
     original = application
     application = student("submit", id=old, original=original, profile={"gpa":3.5,"credits":40},
-                          materials=["成绩单","申请表"])["id"]
+                          proof_texts={"a":"成绩单（已盖章）\n绩点3.5 学分40","b":"申请表\n校内模拟"})["id"]
     check("补正与原申请关联",student("inbox")[0]["original"],original)
     first = service.dispatch("approve", {"id":application,"accept":True}, "teacher", "review-teacher")
     check("辅导员审核后待终审", first["status"], "pending")

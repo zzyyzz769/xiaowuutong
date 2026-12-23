@@ -3,20 +3,34 @@ import base64
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from datetime import datetime, timezone
 from campus_access import REASONS, check_plan, fingerprint
 from campus_funding import check_fund, funds, save_fund, guard
-from rulelens_engine import BOUNDS, compile_ai, compile_local, diff, evaluate, extract, inspect, simulate, test_cases, validate
+from rulelens_engine import BOUNDS, FIELDS, valid_input, compile_ai, compile_local, diff, evaluate, extract, inspect, simulate, test_cases, validate
 ROOT=Path(__file__).parent
 DB=ROOT/'rulelens.db'
+# 同一服务的不同浏览器会话可分别使用日常库与演示库。
+session_db: ContextVar[Path | None] = ContextVar("rulelens_session_db", default=None)
+
+@contextmanager
+def using_database(path):
+    token = session_db.set(path)
+    try:
+        yield
+    finally:
+        session_db.reset(token)
+
 DEMO='绩点不低于3.5。专业排名在前20%。无挂科记录。需提交成绩单和申请表。审批流程：辅导员→教务处。'
-def db():
-    c=sqlite3.connect(DB,timeout=10);c.row_factory=sqlite3.Row;return c
+def db(path=None):
+    if path is None:
+        path = session_db.get() or DB
+    c=sqlite3.connect(path,timeout=10);c.row_factory=sqlite3.Row;return c
 def now():return datetime.now(timezone.utc).isoformat(timespec='seconds')
-def init():
-    with closing(db()) as c, c:
+def init(path=None):
+    with closing(db(path)) as c, c:
         c.executescript('CREATE TABLE IF NOT EXISTS policies(id INTEGER PRIMARY KEY, title TEXT, body TEXT, created TEXT); CREATE TABLE IF NOT EXISTS applications(id INTEGER PRIMARY KEY, policy_id INTEGER, owner TEXT, profile TEXT, materials TEXT, stage INTEGER DEFAULT 0, status TEXT DEFAULT "pending", created TEXT); CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor TEXT, action TEXT, detail TEXT, created TEXT);')
         c.execute("CREATE TABLE IF NOT EXISTS replacements(old_id INTEGER PRIMARY KEY, new_id INTEGER UNIQUE NOT NULL)")
         c.execute("""CREATE TABLE IF NOT EXISTS growth_history(
@@ -87,8 +101,7 @@ def student_profile(connection, action, owner, data):
     for key, value in data["profile"].items():
         if key not in BOUNDS or value is None:
             continue
-        lo, hi = BOUNDS[key]
-        if type(value) not in (int, float) or not lo <= value <= hi:
+        if type(value) not in (int, float) or not valid_input(key,value):
             raise ValueError("请核对档案数值范围。")
         values[key] = value
     body = {"profile": values, "goals": data.get("goals", "")[:300],
@@ -172,12 +185,9 @@ def dispatch(action, d, role, owner):
         elif action=='publish':
             c.execute("BEGIN IMMEDIATE")
             p=validate(d['policy']);
-            from policy_paths import TRIGGER
-            import re
-            if p.get("routes") or re.search(TRIGGER,p["source"]):
-                reference=compile_local(p["source"],p["title"])
-                if any(reference.get(k)!=p.get(k) for k in ("routes","rules","gates","steps","materials","unresolved")):
-                    raise ValueError("制度分支与原文不一致，请重新生成规则。")
+            from policy_audit import verify_source
+            if not verify_source(p,compile_local(p["source"],p["title"])):
+                raise ValueError("规则、分支、材料或流程与原文不一致，请重新生成规则。")
             if not d.get('confirm') or inspect(p):raise ValueError('必须人工确认且解决全部检测疑点后才能发布')
             previous = d.get("previous_id")
             if previous is not None:
@@ -272,14 +282,30 @@ def dispatch(action, d, role, owner):
                     (owner, int(d["id"]))).fetchone()
                 if not last or last["id"] != original or last["status"] != "rejected":
                     raise ValueError("只能补正本人该事项最近一次退回的申请。")
-            p=policy(c,d['id']); profile=d['profile']; materials=d.get('materials',[])
+            p=policy(c,d['id'])
+            from growth import material_agent, review_agent
+            fields=list(dict.fromkeys(r["field"] for r in p["rules"]))
+            profile={k:d["profile"].get(k) for k in fields}
+            if any(v is not None and (type(v) not in (int,float) or not valid_input(k,v)) for k,v in profile.items()):
+                raise ValueError("请核对申请数值、范围和单位。")
             guard(c,d["id"],owner)
-            if evaluate(p,profile)['status']!='pass':raise ValueError('预审未通过或资料不足')
-            if not all(m in materials for m in p['materials']):raise ValueError('材料尚未齐全')
+            # Recompute against the current policy. Never trust checkboxes or a cached verdict.
+            texts=d.get("proof_texts",{})
+            if not isinstance(texts,dict) or any(not isinstance(t,str) or not t.strip() for t in texts.values()):
+                raise ValueError("材料无法读取，请重新上传。")
+            report=material_agent(p,texts)
+            review=review_agent(p,profile,report)
+            if review["missing"]:
+                raise ValueError("材料尚未齐全，请上传并核对"+"、".join(review["missing"])+"。")
+            if review["conflicts"]:
+                raise ValueError("材料和表单数值不一致，请核对"+"、".join(review["conflicts"])+"。")
+            if not review["ready"]:
+                raise ValueError("预审未通过或资料不足。")
+            materials=p["materials"]
+            summary={"核对材料":materials,"已比较字段":[FIELDS[k] for k in fields if k in report["readings"]]}
             cur=c.execute('INSERT INTO applications(policy_id,owner,profile,materials,created) VALUES(?,?,?,?,?)',(int(d['id']),owner,json.dumps(profile),json.dumps(materials,ensure_ascii=False),now()));result={'id':cur.lastrowid};audit(c,owner,'submit',cur.lastrowid)
-            if d.get("review"):
-                c.execute("INSERT INTO review_notes VALUES(?,?)",
-                          (result["id"], json.dumps(d["review"], ensure_ascii=False)))
+            c.execute("INSERT INTO review_notes VALUES(?,?)",
+                      (result["id"],json.dumps(summary,ensure_ascii=False)))
             if original is not None:
                 c.execute("INSERT INTO corrections VALUES(?,?)", (original, result["id"]))
         elif action == "pending_id":

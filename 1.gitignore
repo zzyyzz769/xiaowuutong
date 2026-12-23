@@ -9,3 +9,10 @@ __pycache__/
 *.sqlite*
 /data/
 /chroma_db/
+study.csv
+study-results*/
+匿名记录*.csv
+试用记录*/
+*.bundle
+*.log
+/backups/

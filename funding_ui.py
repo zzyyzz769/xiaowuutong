@@ -16,17 +16,31 @@ def money(e):
 def planner(open_page):
     ribbon("校务通   /   资助政策推演","如果有 100 万元，怎样让更多人受益？",
            "在同一批合成学生上改变排名条件与分配方式，核对受益人数、缺口和互斥限制。",2)
+    ss=st.session_state
+    ss.setdefault("aid_base",1000000)
     def interpret():
-        values=preferences(st.session_state.budget_text)
-        for k,v in values.items():
-            if k=="goal" or 1<=v<=100000000:st.session_state["aid_"+k]=v
+        values=preferences(ss.budget_text)
+        base=values.get("budget",ss.aid_base)
+        new=base+values.get("delta",0)
+        ss.aid_message=""
+        if (values.get("unclear") or not 1<=new<=100000000 or not 1<=base<=100000000
+                or values.get("unit",1)<1 or (not set(values)&{"budget","unit","delta"})):
+            ss.aid_message="金额有歧义或超出范围，已保留原值。请核对下方控件。"
+            return
+        ss.aid_goal=values["goal"]
+        if "unit" in values:ss.aid_unit=values["unit"]
+        if "budget" in values or "delta" in values:
+            ss.aid_base=base
+            ss.aid_budget=new
     a,b=st.columns([5,1.3],vertical_alignment="bottom")
     st.session_state.setdefault("budget_text","预算100万元，每人3000元，兼顾学业和家庭困难")
     a.text_input("写下目标",key="budget_text")
     if st.session_state.pop("budget_autoread",False):
         interpret()
     b.button("读入目标",on_click=interpret,width="stretch")
-    st.caption("本机提取预算、单人金额和倾向。下方数值可修改，以控件为准。")
+    if ss.get("aid_message"):st.warning(ss.aid_message)
+    st.caption("试试「把预算减少二十万元，困难学生优先」。增减始终相对原预算计算，重复读入不会重复扣减。")
+    before=st.number_input("对照用原预算（元）",1,100000000,key="aid_base",step=10000)
     for key,v in dict(budget=1000000,unit=3000,goal=GOALS[2]).items():
         st.session_state.setdefault("aid_"+key,v)
     a,b,c=st.columns(3)
@@ -43,9 +57,30 @@ def planner(open_page):
     if not title:
         st.warning("请填写资助名称。")
         return
+    if relaxed<=normal or unit>budget:
+        st.warning("困难路径的排名范围需更宽，单人金额不能超过总预算。请调整后再试。")
+        return
     cases=propose(title,budget,unit,n,normal,relaxed,prize,group)
     goal=st.segmented_control("选择要研究的方案",GOALS,required=True,key="aid_goal")
     plan=next(p for p in cases if p["goal"]==goal)
+    if budget!=before:
+        from campus_funding import impact
+        x=impact(plan,before)
+        ribbon(f'同一资格条件与排序   /   {before:,} 元 → {budget:,} 元',
+               f'可覆盖人数从 {x["old"]} 人变为 {x["now"]} 人',
+               "　".join(f'{k}样本 {v[0]} → {v[1]} 人' for k,v in x["groups"].items()),1)
+        bars(list(x["groups"]),[(key,[v[i] for v in x["groups"].values()]) for i,key in enumerate(("原预算","调整后"))],
+             "原预算与调整预算按困难情况的覆盖人数",190)
+        if x["restore"]:
+            st.write(f'保留原名额还差 {x["restore"]:,} 元。'
+                     + (f'若允许等额调整，每人最多发 {x["safe_unit"]:,} 元。' if x["safe_unit"] else '当前预算不足以每人发放 1 元。'))
+        if x["changes"]:
+            from collections import Counter
+            name,count=Counter(r["学院"] for r in x["changes"]).most_common(1)[0]
+            st.write(f'按变动人数，{name}位居首位，共 {count} 人。下表只展示合成编号，失去名额不等于资格被取消。')
+            with st.expander(f'逐一核对 {len(x["changes"])} 个变动名额'):
+                st.dataframe(x["changes"],hide_index=True,width="stretch",alt="预算增减使名额变动的合成样本及排序")
+                st.download_button("保存预算影响明细",json.dumps(dict(synthetic=True,before=before,after=budget,goal=goal,unit=unit,**x),ensure_ascii=False),"changes.json")
     for col,k,label in zip(st.columns(4),["qualified","covered","need","high"],
                            ["符合资格","预算可覆盖","其中困难学生","其中排名前 10%"]):
         col.metric(label,f'{plan[k]:,} 人')

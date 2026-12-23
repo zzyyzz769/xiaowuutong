@@ -11,12 +11,8 @@ SAMPLE="我大二，家庭经济困难，绩点3.42，专业排名前26%，无�
 
 
 def preferences(text):
-    values={}
-    for key,pattern in [("budget",r"(?:预算|总额|资金|投入)(?:是|有|为|约|共|上限)?\s*(\d+(?:\.\d+)?)\s*(万?)"),
-                        ("unit",r"(?:每人|每名学生|单人)(?:发放|补助|资助|发|给|为)?\s*(\d+(?:\.\d+)?)\s*(万?)")]:
-        m=re.search(pattern,text)
-        if m:
-            values[key]=int(float(m[1])*(10000 if m[2] else 1))
+    from campus_language import amounts
+    values=amounts(text)
     values["goal"]=GOALS[2] if re.search("兼顾|平衡",text) else GOALS[1] if "困难" in text else GOALS[0]
     return values
 
@@ -58,8 +54,26 @@ def propose(title,budget,unit,n,normal,relaxed,prize,group):
         cases.append(dict(goal=goal,rank=x,relax=y,policy=p,fund=fund,qualified=len(eligible),
             covered=len(ids),need=sum(s["困难样本"] for s in covered),
             high=sum(s["排名百分比"]<=10 for s in covered),spent=unit*len(ids),
-            shortfall=max(0,unit*len(eligible)-budget),ids=ids))
+            shortfall=max(0,unit*len(eligible)-budget),ids=ids,
+            priority_list=[(s["编号"],s["困难样本"],s["学院"],s["排名百分比"]) for s in eligible]))
     return cases
+
+
+def impact(plan,before):
+    unit=plan["fund"]["unit"]
+    ranks=plan["priority_list"]
+    old=min(len(ranks),before//unit)
+    now=plan["covered"]
+    changes=[{"样本":r[0],"顺序":i+1,"类别":"困难" if r[1] else "其他",
+              "学院":r[2],"排名前 %":r[3],"变化":"失去名额" if now<old else "新增名额"}
+             for i,r in enumerate(ranks) if min(now,old)<=i<max(now,old)]
+    groups={}
+    for group in ("困难","其他"):
+        ids=[i for i,r in enumerate(ranks) if ("困难" if r[1] else "其他")==group]
+        groups[group]=[sum(i<limit for i in ids) for limit in (old,now)]
+    return dict(old=old,now=now,changes=changes,groups=groups,
+                restore=max(0,old*unit-plan["fund"]["budget"]),
+                safe_unit=min(unit,plan["fund"]["budget"]//old) if old else unit)
 
 
 def save_fund(c,pid,fund):
@@ -87,7 +101,9 @@ def analyze(text,archive,catalog,inbox,model=None,today=None):
     """需求分解→查目录→逐项预审→冲突与期限复核→生成行动顺序。模型只能提供检索线索。"""
     today=today or date.today().isoformat()
     profile=dict(archive)
-    parsed=extract_fields(text)
+    invalid=set()
+    parsed=extract_fields(text,invalid)
+    for key in invalid:profile[key]=None
     for key,v in parsed.items():profile[key]=next(iter(v)) if len(v)==1 else None
     titles={r["id"]:r["title"] for r in catalog}
     hints=[]

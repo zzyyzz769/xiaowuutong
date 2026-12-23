@@ -50,6 +50,13 @@ def parse_notice(text, today=None):
 
 
 def busy(hub, first, last, skip=None):
+    with hub.rag._connect() as conn:
+        hub._verify(conn)
+        return committed(conn,hub.rag,hub.name,first,last,skip)
+
+
+def committed(conn,rag,user,first,last,skip=None):
+    """The same calendar for preview and transactional checks, including pending writes."""
     records=[]
     def put(a,b,title,place):
         a,b=datetime.fromisoformat(a),datetime.fromisoformat(b)
@@ -57,27 +64,43 @@ def busy(hub, first, last, skip=None):
             a,b=a.astimezone().replace(tzinfo=None),b.astimezone().replace(tzinfo=None)
         if a.date()<=last and b.date()>=first:
             records.append((a,b,title,place))
-    for e in hub.calendar():
-        if e["id"]!=skip:
+    tables={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "hub_agenda" in tables:
+        for e in conn.execute("SELECT * FROM hub_agenda WHERE user=? AND id!=? AND start<? AND finish>=?",
+                              (user,skip or -1,(last+DAY).isoformat(),first.isoformat())):
             put(e["start"],e["finish"],e["title"],e["place"])
-    for a in hub.rag.get_activities(hub.user):
-        if a["enrolled"] and a["status"]=="published":
-            put(a["starts_at"],a["ends_at"],a["title"],a["location"])
-    for x in hub.objects("exchange"):
-        if x["status"] in ("已约定","已完成"):
-            put(x["start"],(datetime.fromisoformat(x["start"])+timedelta(hours=1)).isoformat(),
-                "技能互助 · "+x["teaches"][x["people"].index(hub.name)],"双方约定")
-    current=hub.rag.get_user_settings(hub.user)["current_week"]
-    courses=hub.rag.get_schedule(hub.user)
+    for a in conn.execute("""SELECT a.* FROM activities a JOIN activity_enrollments e
+        ON e.activity_id=a.id WHERE e.username=? AND a.status='published'""",(user,)):
+        put(a["starts_at"],a["ends_at"],a["title"],a["location"])
+    if "hub_object" in tables:
+        import json
+        for row in conn.execute("SELECT info FROM hub_object WHERE kind='exchange'"):
+            x=json.loads(row[0])
+            if user in x["people"] and x["status"] in ("已约定","已完成"):
+                put(x["start"],(datetime.fromisoformat(x["start"])+timedelta(hours=1)).isoformat(),
+                    "技能互助 · "+x["teaches"][x["people"].index(user)],"双方约定")
+    setting=conn.execute("SELECT current_week FROM user_settings WHERE username=?",(user,)).fetchone()
+    current=int(setting[0]) if setting else 1
+    courses=[dict(r) for r in conn.execute("SELECT * FROM schedule_entries WHERE username=?",(user,))]
     d=first
     while d<=last:
         w=current+(week(d)-week()).days//7
         for row in courses:
-            if row["weekday"]==d.isoweekday() and hub.rag._schedule_week_matches(row,w):
+            if row["weekday"]==d.isoweekday() and rag._schedule_week_matches(row,w):
                 records.append((datetime.combine(d,time.fromisoformat(row["start_time"])),
                        datetime.combine(d,time.fromisoformat(row["end_time"])),row["course_name"],row["location"]))
         d+=DAY
     return sorted(records)
+
+
+def require_free(conn,rag,user,start,end,skip=None,*,private=False):
+    records=committed(conn,rag,user,start.date(),end.date(),skip)
+    hits=collision(start,end,records,0)
+    if hits:
+        if private:
+            raise ValueError("有成员的日程发生冲突，请重新协调时段。")
+        a,b,title,_=hits[0]
+        raise ValueError(f"与「{title}」{a:%m月%d日 %H:%M}–{b:%H:%M} 冲突，请另选时间。")
 
 
 def collision(start,end,records,travel):

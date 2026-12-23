@@ -50,6 +50,7 @@ STUDENT = (
     ("学剪辑，找队友拍短片","我想学视频剪辑，没有电脑，想找队友一起拍校园短片"),
     ("找资助，办申请","我想减轻生活费负担，帮我找资助，准备申请"),
     ("互练口语，约时间","我想找人互练英语口语，约个时间"),
+    ("独自学剪辑，排四周","我是大二学生，没有电脑，想学剪辑，周末只有周六有空，不想组队，帮我安排接下来一个月的学习计划"),
 )
 STAFF = (
     ("把约课变成项目","根据视频剪辑的意向开班，之后发布一个校园短片项目"),
@@ -63,17 +64,19 @@ EXAMPLES = {"student":STUDENT,"admin":ADMIN,"counselor":STAFF}
 def build(text,role):
     """Return separate matches instead of choosing the first hit in a sentence."""
     text=text.strip()[:500]
+    from campus_language import constraints
+    prefs=constraints(text)
     hint=understand(text)
     student,admin=role=="student",role=="admin"
     found=[]
     def has(pattern):
-        return re.search(pattern,text,re.I)
+        return re.search(pattern,prefs["positive"],re.I)
     def add(*keys):
         found.extend(keys)
     if not student:
         if has("预算|资助方案|多少钱.*覆盖|万元") and admin:
             add("budget","policy","approve")
-        if has("试办|无障碍|按时办完|赶不上|接驳") and admin:
+        if has("试办|无障碍|按时办完|赶不上|接驳|压力测试|排队变长|提前关窗") and admin:
             add("access","policy","approve")
         if has("资源|车次|增开|教室分配|座位") and admin:
             add("supply")
@@ -93,16 +96,16 @@ def build(text,role):
             add("audit")
     else:
         # Keep pure policy questions in Q&A. Offer multiple actions for a goal.
-        if has("帮我找资助|减轻|生活费|交不起|负担|家庭困难|经济困难|找补贴|找资助|找助学金|勤工助学") or (
+        if has("申请进度|申请结果|查审批|查进度|查结果|申请状态|退回|补正"):
+            add("result")
+        elif has("帮我找资助|减轻|生活费|交不起|负担|家庭困难|经济困难|找补贴|找资助|找助学金|勤工助学") or (
             has("奖学金|助学金|补助|资助") and has("我想|帮我|我要|我能|能不能|申请一下|准备申请")):
             add("match","apply","result")
-        elif has("申请进度|申请结果|查审批|退回|补正"):
-            add("result")
         elif has("帮我办|帮我申请|我要申请|我想申请"):
             add("apply","result")
         if has("想学|学会|约课|开班|能教我|零基础|从零|我想拍|入门|工作坊|培训|不会剪|没有电脑|学剪辑"):
             add("learn")
-        if has("互练|互教|交换技能|互换|陪练|互助|能教|愿意教|搭子|练口语"):
+        if has("互练|互教|交换技能|互换|陪练|互助|我能教|愿意教|搭子|练口语"):
             add("peer")
         if has("接手|传承|上一届"):
             add("passon")
@@ -129,6 +132,13 @@ def build(text,role):
         elif not student and key in ("peer","deliver"):key="team"
         if not student and key=="learn":key="class"
         add(key)
+    if student:
+        if prefs["solo"]:
+            found=[k for k in found if k not in ("issue","team","peer","deliver")]
+        if prefs["no_course"]:
+            found=[k for k in found if k!="learn"]
+        if prefs["no_apply"]:
+            found=[k for k in found if k!="apply" and (k!="result" or "match" not in found)]
     topic=hint["topic"] if set(found)&{"learn","class","review","team","issue","peer"} else ""
     allowed=routes(sections(role),role)
     steps=list(dict.fromkeys(k for k in found if ACTIONS[k] in allowed)) or ["ask"]

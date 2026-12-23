@@ -1,6 +1,6 @@
 """仅在新建的临时目录运行，关闭后不写回。"""
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 import argparse
 import os
 import secrets
@@ -14,9 +14,10 @@ def seed(folder,include_funds=True):
     from datetime import timedelta
     from rag_core import CampusRAG
     folder=Path(folder).resolve()
-    if not folder.is_relative_to(Path.cwd().resolve()) or any((folder/f).exists() for f in ("campus_system.db","rulelens.db")):
+    temporary = folder.parent == Path(gettempdir()).resolve() and folder.name.startswith("CampusDemo_")
+    if not (temporary or folder.is_relative_to(Path.cwd().resolve())) or any((folder/f).exists() for f in ("campus_system.db","rulelens.db")):
         raise ValueError("请在全新的演示目录创建样本。")
-    rag=CampusRAG(str(folder/"data"),str(folder/"chroma_db"),str(folder/"campus_system.db"))
+    rag=CampusRAG(str(folder/"data"),str(folder/"chroma_db"),str(folder/"campus_system.db"), isolated_demo=True)
     def hub(name,role="student"):
         return Hub(rag,{"username":name,"role":role})
     admin=hub("admin","admin")
@@ -32,9 +33,7 @@ def seed(folder,include_funds=True):
     for account in ("lin","zhou"):
         admin.add_student(account,"Workshop@123")
     with rag._connect() as c:
-        for account in ("lin","zhou","student","counselor"):
-            c.execute("UPDATE users SET salt=?,password_hash=?,iterations=?,must_change_password=0 WHERE username=?",
-                      (*rag._hash_password("Workshop@123"),account))
+        c.execute("UPDATE users SET must_change_password=0 WHERE username IN ('lin','zhou')")
     hub("student").profile(["字幕","剪辑"],4,"剪辑","口语",True)
     hub("lin").profile(["设计","策划"],6,"设计","剪辑",True)
     hub("zhou").profile(["口语","拍摄"],5,"口语","设计",True)
@@ -43,9 +42,8 @@ def seed(folder,include_funds=True):
         ["策划","剪辑","字幕","拍摄"],7,(monday+timedelta(weeks=2)).isoformat(),4,
         ["说明借书步骤","给关键镜头配字幕","注明素材来源与授权"],"为开头 15 秒写出分镜和两条字幕。","演示图书馆 · 站内联系 counselor")
     import rulelens_service as svc
-    from unittest.mock import patch
     from campus_access import fingerprint,DEFAULT
-    with patch.object(svc,"DB",folder/"rulelens.db"):
+    with svc.using_database(folder/"rulelens.db"):
         svc.init()
         policy=svc.dispatch("compile",dict(title="校级奖学金（演示）",source=svc.DEMO),"admin","admin")["policy"]
         svc.dispatch("publish",dict(policy=policy,confirm=True,visit=DEFAULT,confirm_visit=True,
@@ -69,7 +67,8 @@ def main():
     with TemporaryDirectory(prefix="CampusDemo_",ignore_cleanup_errors=True) as td:
         p=Path(td)
         for name in ("app.py","campus_route.py","journey_ui.py","policy_paths.py","campus_funding.py","campus_study.py","funding_ui.py","campus_access.py","access_ui.py","assets/visit.html",
-                     "campus_advisor.py","campus_answers.py","campus_cards.py","campus_hub.py",
+                     "campus_resilience.py","pressure_ui.py","campus_language.py","campus_advisor.py","campus_answers.py","campus_cards.py","campus_hub.py",
+                     "campus_action.py","action_ui.py","policy_audit.py",
                      "campus_motion.py","campus_nav.py","campus_plans.py","growth.py","growth_ui.py",
                      "hub_ui.py","planner_ui.py","policy_lab.py","rag_core.py","rulelens_engine.py","seat_map.py",
                      "rulelens_service.py","rulelens_ui.py","workshop.py","competition_replay.py","workshop_sample.csv",

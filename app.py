@@ -1,6 +1,7 @@
 """校务通 Streamlit 前端。启动：python -m streamlit run app.py"""
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import base64
 import hashlib
 import html
@@ -10,6 +11,7 @@ import altair as alt
 import pandas as pd
 import os
 import re
+import sqlite3
 from datetime import date, datetime, time
 
 import streamlit as st
@@ -23,7 +25,7 @@ from campus_motion import dock, track
 from campus_nav import (COMMUNITY, GROWTH, MAIN_COUNT, PARENT, RULES, SERVICES, label as nav_label,
                         resolve, routes, sections)
 
-from rag_core import GROUPS, ROLE_ACCESS, ROLE_NAMES, CampusRAG
+from rag_core import GROUPS, ROLE_ACCESS, ROLE_NAMES, INITIAL_PASSWORDS, CampusRAG
 
 
 st.set_page_config(page_title="校务通·智行", page_icon="🎓", layout="wide")
@@ -421,9 +423,26 @@ st.markdown("<style>" + visual_assets("campus.css") + "</style>", unsafe_allow_h
 st.markdown("<style>" + visual_assets("motion.css") + "</style>", unsafe_allow_html=True)
 
 
-@st.cache_resource
-def get_rag(llm_model: str, embedding_model: str, base_url: str) -> CampusRAG:
+@st.cache_resource(show_spinner=False)
+def demo_directory():
+    """同一次启动下，各个体验标签页可协作。日常账号仍使用原目录。"""
+    from campus_demo import seed
+    directory = TemporaryDirectory(prefix="CampusDemo_", ignore_cleanup_errors=True)
+    try:
+        seed(directory.name)
+    except Exception:
+        directory.cleanup()
+        raise
+    return directory
+
+
+@st.cache_resource(show_spinner=False)
+def get_rag(llm_model: str, embedding_model: str, base_url: str, root: Path, demo: bool) -> CampusRAG:
     return CampusRAG(
+        data_dir=str(root / "data"),
+        db_dir=str(root / "chroma_db"),
+        system_db=str(root / "campus_system.db"),
+        isolated_demo=demo,
         llm_model=llm_model,
         embedding_model=embedding_model,
         ollama_base_url=base_url,
@@ -432,6 +451,98 @@ def get_rag(llm_model: str, embedding_model: str, base_url: str) -> CampusRAG:
 
 def role_text(role: str) -> str:
     return ROLE_NAMES.get(role, role)
+
+
+def manage_accounts(rag: CampusRAG, actor: dict, demo: bool) -> None:
+    """用户资料仅在管理员展开本栏时加载，不加入公开通讯录。"""
+    if demo:
+        st.caption("当前为临时体验，关闭程序后重置。请只使用虚构资料。")
+    else:
+        st.caption("账号保存在本机，随完整备份一起保存。姓名、学工号和学院不在通讯录中展示。")
+    saved = st.session_state.pop("account_saved", None)
+    if saved:
+        account, message = saved
+        st.session_state.account_mode = "查找账号"
+        st.session_state.account_query = account
+        st.session_state.account_pick = account
+        st.success(message)
+
+    st.session_state.setdefault("account_mode", "查找账号")
+    mode = st.segmented_control("管理用户", ["查找账号", "新增账号"],
+                                required=True, key="account_mode", label_visibility="collapsed")
+    creating = mode == "新增账号"
+    current = {}
+    if creating:
+        key = "acct_new"
+        st.caption("用户名会在校园交流中显示。学号或工号单独填写，可用于登录。")
+    else:
+        term = st.text_input("搜索账号", key="account_query", max_chars=64,
+                             placeholder="输入用户名、姓名、学号、工号或学院，按回车搜索")
+        rows = rag.account_list(actor, term)
+        if not rows:
+            st.info("没有匹配的账号，请更换关键词或新增账号。")
+            return
+        if len(rows) > 100:
+            st.caption("显示前 100 条结果，请输入更完整的关键词缩小范围。")
+        records = {r["username"]: r for r in rows[:100]}
+        def describe(who):
+            r = records[who]
+            return " · ".join(filter(None, (who, role_text(r["role"]), r["display_name"],
+                                             r["college"], "" if r["active"] else "已停用")))
+        if st.session_state.get("account_pick") not in records:
+            if term.strip() and len(records) == 1:
+                st.session_state.account_pick = next(iter(records))
+            else:
+                st.session_state.pop("account_pick", None)
+        chosen = st.selectbox("选择要维护的账号", list(records), key="account_pick",
+                              index=None, placeholder="选择账号查看详情", format_func=describe)
+        if chosen not in records:
+            return
+        current = records[chosen]
+        key = f"acct_{chosen}_{current['profile_version']}"
+        last = current["last_login"][:16].replace("T", " ") or "暂无记录"
+        st.caption(f"创建于 {current['created_at'][:10]}　·　最近登录 {last}")
+        if current["role"] == "admin":
+            st.caption("演示管理员使用固定密码。" if demo else "管理员账号受保护。请在左侧「修改密码」中维护自己的密码。")
+            return
+
+    with st.form(key, border=False):
+        if creating:
+            identity = st.segmented_control("身份", ["学生", "辅导员"], required=True,
+                                             default="学生", key="acct_role",
+                                             help="辅导员可处理审批。学院仅用于查找账号，不限制审批范围。")
+            username = st.text_input("用户名", max_chars=24, key="acct_username",
+                                     placeholder="小写字母开头，3 至 24 位小写字母、数字或下划线")
+            password = st.text_input("临时密码", type="password", max_chars=100, key="acct_password",
+                                     help="至少 10 位。请单独交给本人，首次登录需修改。")
+        else:
+            username = current["username"]
+        number = st.text_input("学号或工号（选填）", current.get("campus_id",""), key=key+"_id",
+                               max_chars=24, help="保留开头的零。清空后仍可使用原用户名登录。")
+        with st.container(horizontal=True):
+            name = st.text_input("姓名（选填）", current.get("display_name",""),
+                                 max_chars=32, key=key+"_name")
+            college = st.text_input("学院（选填）", current.get("college",""),
+                                    max_chars=48, key=key+"_college")
+        active = True
+        if not creating:
+            active = st.checkbox("允许登录", value=bool(current["active"]), key=key+"_active",
+                                 disabled=demo and username in ("student","counselor"),
+                                 help="取消勾选并保存后停用该账号，保留课表、申请与消息。")
+        submit = st.form_submit_button("创建账号" if creating else "保存修改",
+                                       type="primary", key=key+"_submit")
+    if submit:
+        if creating:
+            role = {"学生":"student", "辅导员":"counselor"}.get(identity or "")
+            rag.save_account(actor, username, campus_id=number, display_name=name, college=college,
+                             role=role, password=password)
+            message = "账号已创建。请将临时密码单独交给本人，首次登录需改密。"
+        else:
+            rag.save_account(actor, username, campus_id=number, display_name=name, college=college,
+                             revision=current["profile_version"], active=active)
+            message = "账号资料已保存。" if active else "账号已停用，原有记录保留。"
+        st.session_state.account_saved = (username.strip(), message)
+        st.rerun()
 
 
 @st.cache_data(ttl=60)
@@ -469,7 +580,7 @@ def count_filter(values, label, key):
         color=alt.condition(selection, alt.value("#477963"), alt.value("#d1d8cf")),
         tooltip=[f"{label}:N", "数量:Q"]
     ).add_params(selection).properties(height=max(64, 23*len(counts)))
-    event = st.altair_chart(chart, key=key, on_select="rerun", use_container_width=True)
+    event = st.altair_chart(chart, key=key, on_select="rerun", width="stretch")
     st.caption("点击横条筛选下方明细，双击恢复全部。")
     return {entry[label] for entry in event.selection.get("items", []) if label in entry}
 
@@ -558,6 +669,9 @@ def render_weekly_schedule(
         st.caption("无法对应个人作息节次的课程已放在“其他时间”行，课程原始时间保持不变。")
 
 
+moderation_labels = {"review": "待复核", "blocked": "已拦截，待复核", "hidden": "复核未通过"}
+
+
 def show_moderation_result(result: dict, success_text: str = "发布成功。") -> None:
     status = result.get("status", "visible")
     if status in {"visible", "delivered"}:
@@ -565,7 +679,7 @@ def show_moderation_result(result: dict, success_text: str = "发布成功。") 
     elif status == "review":
         st.warning("内容已提交，但需要管理员复核后才会公开或送达。原因：" + (result.get("reason") or "需要人工确认"))
     else:
-        st.error("内容已拦截，不会公开展示或送达。原因：" + (result.get("reason") or "命中安全规则"))
+        st.error("内容已拦截，管理员复核前不会公开或送达。原因：" + (result.get("reason") or "命中安全规则"))
     if result.get("notice"):
         st.caption(result["notice"])
 
@@ -597,19 +711,42 @@ def highlight_document(text: str, snippet: str) -> str:
     )
 
 
-# 登录只使用默认模型配置；登录后可在侧边栏调整。
-rag = get_rag(default_local_model(), "bge-m3", "http://127.0.0.1:11434")
-demo_mode=os.getenv("CAMPUS_ISOLATED_DEMO")=="1"
+standalone_demo = os.getenv("CAMPUS_ISOLATED_DEMO") == "1"
 if "user" not in st.session_state:
     st.session_state.user = None
 
-DEMO_USERS={"student":("学生","Workshop@123"),"counselor":("辅导员","Workshop@123"),"admin":("管理员","Admin@123")}
+DEMO_ROLES = {"student": "学生端", "counselor": "教师端", "admin": "管理员端"}
 
 
-def fill_demo(account):
-    if demo_mode and account in DEMO_USERS:
-        st.session_state.account_name=account
-        st.session_state.account_pass=DEMO_USERS[account][1]
+def storage_root(demo: bool) -> Path:
+    # 独立体验程序已在临时目录运行。日常程序的快捷入口另建临时目录。
+    if demo and not standalone_demo:
+        return Path(demo_directory().name)
+    return Path(".")
+
+
+def login(username: str, password: str, *, demo: bool):
+    try:
+        with st.spinner("正在准备演示数据…" if demo else "正在登录…"):
+            client = get_rag(default_local_model(), "bge-m3", "http://127.0.0.1:11434",
+                             storage_root(demo), demo)
+            authenticated = client.authenticate(username, password)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    except Exception as exc:
+        st.error(f"登录暂时失败：{exc}")
+        return
+    if not authenticated:
+        st.error("账号或密码不正确，或账号已停用。连续失败 5 次会锁定 5 分钟。")
+        if not demo and username.strip() in DEMO_ROLES:
+            st.caption(f"想直接演示？请点上方的「{DEMO_ROLES[username.strip()]}」，无需再输密码。")
+        return
+    st.session_state.clear()
+    st.session_state.user = authenticated
+    st.session_state.demo_session = demo
+    st.rerun()
+
 
 def campus_cover():
     height = "clamp(165px,30vw,365px)"
@@ -635,39 +772,46 @@ if not st.session_state.user:
                 "</div></div>",
                 unsafe_allow_html=True,
             )
-            if demo_mode:
-                st.caption("选择体验身份，自动填入账号和密码")
-                with st.container(horizontal=True, gap="small"):
-                    for account,(name,_) in DEMO_USERS.items():
-                        st.button(name,key="fill_"+account,width="stretch",
-                                  on_click=fill_demo,args=(account,))
+            st.caption("一键体验 · 使用虚拟数据，进入后可随时换端")
+            with st.container(horizontal=True, gap="small", key="demo_roles"):
+                for account, title in DEMO_ROLES.items():
+                    if st.button(title, key="fill_"+account, width="stretch"):
+                        login(account, INITIAL_PASSWORDS[account], demo=True)
+            st.caption("演示账号登录" if standalone_demo else "本机账号登录 · 已改密请使用新密码")
             with st.form("login_form",border=False):
-                username = st.text_input("用户名", placeholder="请输入用户名",key="account_name")
+                username = st.text_input("用户名", placeholder="用户名、学号或工号",key="account_name")
                 password = st.text_input("密码", type="password", placeholder="请输入密码",key="account_pass")
                 submitted = st.form_submit_button("登录", type="primary", width="stretch")
             if submitted:
-                try:
-                    authenticated = rag.authenticate(username, password)
-                    if authenticated:
-                        st.session_state.user = authenticated
-                        st.session_state.pop("qa_csv", None)
-                        st.rerun()
-                    else:
-                        st.error("用户名或密码错误。连续失败 5 次会锁定 5 分钟。")
-                except ValueError as exc:
-                    st.error(str(exc))
-                except Exception as exc:
-                    st.error(f"登录暂时失败：{exc}")
-            if demo_mode:st.caption("独立体验 · 仅使用虚拟资料，关闭体验程序后重置")
+                login(username, password, demo=standalone_demo)
         with st.expander("首次登录与账号帮助"):
-            initial = ({"admin":"Admin@123", "student":"Workshop@123","counselor":"Workshop@123"}
-                       if os.getenv("CAMPUS_ISOLATED_DEMO")=="1" else rag.initial_accounts())
-            st.table([{"身份": label, "用户名": name, "密码": initial.get(name,"请使用修改后的密码")}
-                      for name,label in (("admin","管理员"),("student","学生"),("counselor","辅导员"))])
-            st.caption("已经修改过密码的账号，请使用修改后的密码。等待解锁不会重置密码。")
+            st.caption("演示账号的初始密码固定。教师端对应辅导员。")
+            rows = "".join(
+                f'<tr><td>{title}</td><td>{name}</td><td>{INITIAL_PASSWORDS[name]}</td></tr>'
+                for name, title in DEMO_ROLES.items()
+            )
+            st.html('<table translate="no" class="notranslate" style="width:100%;font-size:0.88rem">'
+                    '<thead><tr><th>身份</th><th>用户名</th><th>初始密码</th></tr></thead>'
+                    f'<tbody>{rows}</tbody></table>')
+            if not standalone_demo:
+                st.caption("点上方按钮进入独立演示。本机账号的密码和启用状态不受影响。")
+            st.caption("已绑定学号或工号的用户也可以用该编号登录。等待解锁不会重置密码。")
     st.stop()
 
 user = st.session_state.user
+demo_mode = standalone_demo or st.session_state.get("demo_session", False)
+root = storage_root(demo_mode)
+rulelens_service.session_db.set(root / "rulelens.db" if demo_mode else None)
+rag = get_rag(default_local_model(), "bge-m3", "http://127.0.0.1:11434", root, demo_mode)
+try:
+    rag.check_session(user)
+except PermissionError:
+    st.session_state.clear()
+    st.session_state.login_notice = "账号状态或密码已变更，请重新登录。"
+    st.rerun()
+except sqlite3.Error:
+    st.error("暂时无法核验账号，请稍后刷新。")
+    st.stop()
 
 if user.get("must_change_password"):
     _, password_column, _ = st.columns([0.35, 1.3, 0.35])
@@ -679,7 +823,7 @@ if user.get("must_change_password"):
                 old_password = st.text_input("当前默认密码", type="password")
                 new_password = st.text_input("新密码（至少 8 位）", type="password")
                 confirm_password = st.text_input("再次输入新密码", type="password")
-                submitted = st.form_submit_button("修改密码并进入系统", type="primary", use_container_width=True)
+                submitted = st.form_submit_button("修改密码并进入系统", type="primary", width="stretch")
             if submitted:
                 if new_password != confirm_password:
                     st.error("两次输入的新密码不一致。")
@@ -691,7 +835,7 @@ if user.get("must_change_password"):
                         st.rerun()
                     except Exception as exc:
                         st.error(f"修改失败：{exc}")
-        if st.button("退出登录", key="required_password_logout", use_container_width=True):
+        if st.button("退出登录", key="required_password_logout", width="stretch"):
             st.session_state.clear()
             st.rerun()
     st.stop()
@@ -764,7 +908,7 @@ page_descriptions = {
     "文档管理": "批量导入、预检、重建索引并维护制度版本。",
     "自动诊断": "检查权限隔离、索引一致性和检索服务。",
     "审计日志": "查看角色访问记录并导出脱敏日志。",
-    "系统维护": "备份或恢复本机完整数据，并添加或清除明确标注的演示内容。",
+    "系统维护": "管理本机用户账号，备份或恢复数据，维护演示内容。",
 }
 
 unread_count = rag.get_unread_count(user)
@@ -778,13 +922,14 @@ with st.sidebar:
     if demo_mode:
         st.caption("切换体验身份 · 虚拟数据")
         with st.container(key="demo_roles"):
-            for account,(title,secret) in DEMO_USERS.items():
-                if account!=user["username"] and st.button("体验"+title+"端",width="stretch"):
-                    other=rag.authenticate(account,secret)
+            for account, title in DEMO_ROLES.items():
+                if account!=user["username"] and st.button("体验"+title,width="stretch"):
+                    other=rag.authenticate(account, INITIAL_PASSWORDS[account])
                     if other:
                         previous=st.session_state.get("active_route")
                         st.session_state.clear()
                         st.session_state.user=other
+                        st.session_state.demo_session = True
                         if previous in ("校园出题","我想学","申请进度","协同申办"):
                             destination="申请进度" if previous=="协同申办" else previous
                             st.session_state.pending_navigation=(destination,"")
@@ -838,7 +983,7 @@ with st.sidebar:
             embedding_model = st.text_input("嵌入模型", value="bge-m3")
             base_url = st.text_input("Ollama 地址", value="http://127.0.0.1:11434")
             st.caption("更换嵌入模型后，需要重新向量化全部现有文档。")
-            rag = get_rag(llm_model, embedding_model, base_url)
+            rag = get_rag(llm_model, embedding_model, base_url, root, demo_mode)
     
         with st.expander("问答偏好"):
             top_k = st.slider("最多显示来源数", 1, 5, 3)
@@ -855,7 +1000,7 @@ with st.sidebar:
     
     st.divider()
     with st.expander("导出个人记录"):
-        if st.button("生成我的问答 CSV", use_container_width=True):
+        if st.button("生成我的问答 CSV", width="stretch"):
             try:
                 st.session_state.qa_csv = rag.export_qa_csv(user)
                 st.success("CSV 已生成，仅包含当前账户的问答。")
@@ -867,11 +1012,11 @@ with st.sidebar:
                 data=st.session_state.qa_csv,
                 file_name="校务通_问答记录.csv",
                 mime="text/csv",
-                use_container_width=True,
+                width="stretch",
             )
             st.caption("已嵌入当前账户的零宽溯源水印")
     
-        if st.button("导出我的全部记录", use_container_width=True):
+        if st.button("导出我的全部记录", width="stretch"):
             try:
                 with st.spinner("正在整理个人课表、问答和活动记录……"):
                     st.session_state.personal_export = rag.export_personal_data(user)
@@ -882,22 +1027,25 @@ with st.sidebar:
             st.download_button(
                 "下载个人数据 ZIP", data=st.session_state.personal_export,
                 file_name=f"校务通_{user['username']}_个人数据.zip", mime="application/zip",
-                use_container_width=True,
+                width="stretch",
             )
             st.caption("只含自己的课表、问答和活动报名，不含其他用户资料。")
     
-    with st.expander("修改密码"): 
-        with st.form("password_form"):
-            old_password = st.text_input("原密码", type="password")
-            new_password = st.text_input("新密码（至少 8 位）", type="password")
-            change = st.form_submit_button("确认修改")
-        if change:
-            try:
-                rag.change_password(user, old_password, new_password)
-                st.session_state.user["must_change_password"] = False
-                st.success("密码已修改。")
-            except Exception as exc:
-                st.error(str(exc))
+    if demo_mode and user["username"] in DEMO_ROLES:
+        st.caption("演示账号使用固定初始密码。")
+    else:
+        with st.expander("修改密码"):
+            with st.form("password_form"):
+                old_password = st.text_input("原密码", type="password")
+                new_password = st.text_input("新密码（至少 8 位）", type="password")
+                change = st.form_submit_button("确认修改")
+            if change:
+                try:
+                    rag.change_password(user, old_password, new_password)
+                    st.session_state.user["must_change_password"] = False
+                    st.success("密码已修改。")
+                except Exception as exc:
+                    st.error(str(exc))
 
     if st.button("退出登录", width="stretch"):
         st.session_state.clear()
@@ -1093,14 +1241,14 @@ def render_documents() -> None:
         theta="文档数:Q",color=alt.Color(f"{dimension}:N",scale=alt.Scale(range=["#27725d","#c67947","#bea046","#6578a1","#956482"])),
         opacity=alt.condition(pick,alt.value(1),alt.value(0.35)),tooltip=[dimension,"文档数"]
     ).add_params(pick).properties(height=205)
-    event = st.altair_chart(chart,key="library_"+dimension,on_select="rerun",use_container_width=True)
+    event = st.altair_chart(chart,key="library_"+dimension,on_select="rerun",width="stretch")
     selection = event.selection.get("category",[])
     if selection:
         values = [entry[dimension] for entry in selection if dimension in entry]
         if values:
             rows = [row for row in rows if row[dimension] in values]
     st.caption(f"点击扇区筛选下表，双击图面恢复全部。目前显示 {len(rows)} 份文档。")
-    st.dataframe(rows, use_container_width=True, hide_index=True)
+    st.dataframe(rows, width="stretch", hide_index=True)
 
 
 if quiet:
@@ -1384,9 +1532,9 @@ if page == "消息中心":
     st.caption("私信、评论回复、活动报名和审核结果会集中出现在这里。消息只保存在本机；点击消息可标记已读并前往对应功能。")
     notifications = rag.get_notifications(user)
     header_cols = st.columns([3, 1])
-    header_cols[0].write(f"共 {len(notifications)} 条消息，其中 {unread_count} 条未读。")
+    header_cols[0].write(f"显示最近 {len(notifications)} 条消息，全部消息中有 {unread_count} 条未读。")
     if header_cols[1].button(
-        "全部标为已读", use_container_width=True, disabled=not unread_count
+        "全部标为已读", width="stretch", disabled=not unread_count
     ):
         rag.mark_all_notifications_read(user)
         st.rerun()
@@ -1412,6 +1560,10 @@ if page == "消息中心":
                     if is_unread:
                         rag.mark_notification_read(user, int(notice["id"]))
                     target, _, subpage = notice["link"].partition("|")
+                    if notice["kind"] == "私信" and subpage == "站内私信":
+                        sender = notice["title"].removesuffix(" 发来一条私信")
+                        if sender != notice["title"]:
+                            st.session_state.message_recipient = sender
                     if target == "消息中心":
                         st.rerun()
                     open_page(target, subpage)
@@ -1459,11 +1611,11 @@ if page == "校园社区":
                 st.markdown(f"**{post['title']}**")
                 st.caption(f"#{post['id']} · {post['category']} · {post['username']} · {post['created_at']}")
                 if post["status"] != "visible":
-                    st.warning(f"你的帖子当前状态：{post['status']}；{post.get('moderation_reason') or '等待复核'}")
+                    st.warning(f"你的帖子{moderation_labels.get(post['status'], '未公开')}。{post.get('moderation_reason') or ''}")
                 st.text(post["content"])
                 if post.get("image_path"):
                     try:
-                        st.image(post["image_path"], use_container_width=True)
+                        st.image(post["image_path"], width="stretch")
                     except Exception:
                         st.caption("图片文件暂时无法显示。")
                 action_cols = st.columns([1, 1, 5])
@@ -1566,7 +1718,7 @@ if page == "校园社区":
                 st.markdown(f"**{item['title']} · ¥{item['price']:.2f}**")
                 st.caption(f"{item['category']} · 发布者 {item['username']} · {item['created_at']}")
                 if item["risk_status"] != "visible":
-                    st.warning(f"你的商品正在复核或已拦截：{item['risk_reason']}")
+                    st.warning(f"你的商品{moderation_labels.get(item['risk_status'], '未公开')}。{item['risk_reason']}")
                 st.text(item["description"])
                 status_name = {"active": "在售", "sold": "已售出", "closed": "已下架"}.get(item["status"], item["status"])
                 st.caption("状态：" + status_name)
@@ -1661,20 +1813,25 @@ if page == "校园社区":
         if community_page == "内容审核":
             st.subheader("社区内容安全复核")
             st.caption("这里只列出被拦截或需要复核的帖子、评论、商品、树洞和私信。通过后才会公开或送达；拒绝会保持隐藏。普通私信不在这里展示。")
+            if note := st.session_state.pop("moderation_note", ""):
+                st.info(note)
             queue = rag.get_moderation_queue(user)
             if not queue:
                 st.success("当前没有待复核内容。")
             for item in queue:
                 with st.container(border=True):
-                    st.markdown(f"**{item['type']} #{item['id']} · {item['status']}**")
+                    st.markdown(f"**{item['type']} #{item['id']} · {moderation_labels[item['status']]}**")
                     st.caption(f"提交人 {item['author']} · {item['created_at']} · {item['reason'] or '模型建议复核'}")
                     st.text(item["content"])
                     cols = st.columns(2)
-                    if cols[0].button("通过并展示／送达", key=f"approve_{item['table']}_{item['id']}"):
-                        rag.review_moderation_item(user, item["table"], item["id"], True)
-                        st.rerun()
-                    if cols[1].button("拒绝并保持隐藏", key=f"reject_{item['table']}_{item['id']}"):
-                        rag.review_moderation_item(user, item["table"], item["id"], False)
+                    approve = cols[0].button("通过并展示／送达", key=f"approve_{item['table']}_{item['id']}")
+                    reject = cols[1].button("拒绝并保持隐藏", key=f"reject_{item['table']}_{item['id']}")
+                    if approve or reject:
+                        try:
+                            rag.review_moderation_item(user, item["table"], item["id"], approve)
+                            st.session_state.moderation_note = "已通过复核。" if approve else "已拒绝，内容保持隐藏。"
+                        except ValueError as exc:
+                            st.session_state.moderation_note = str(exc)
                         st.rerun()
 
 if page in SERVICES:
@@ -1815,7 +1972,7 @@ if page in SERVICES:
                         key="schedule_pdf_ocr",
                         help="只识别本页文字过少的 PDF；首次使用 OCR 需安装相应本地组件。",
                     )
-                    if st.button("解析并预览 PDF", type="primary", use_container_width=True):
+                    if st.button("解析并预览 PDF", type="primary", width="stretch"):
                         try:
                             with st.spinner("正在本地读取 PDF，请稍候……"):
                                 parsed = rag.parse_schedule_pdf(
@@ -1871,14 +2028,14 @@ if page in SERVICES:
                                     st.warning(error)
                         if st.button(
                             "确认导入以上课程", key="confirm_schedule_pdf",
-                            disabled=not entries, use_container_width=True,
+                            disabled=not entries, width="stretch",
                         ):
                             imported = rag.import_schedule_entries(user, entries, source="PDF")
                             st.session_state.schedule_import_notice = imported
                             st.session_state.pop("schedule_pdf_preview", None)
                             st.rerun()
                 elif schedule_file:
-                    if st.button("导入 CSV 课表", type="primary", use_container_width=True):
+                    if st.button("导入 CSV 课表", type="primary", width="stretch"):
                         try:
                             imported = rag.import_schedule_csv(user, schedule_file.getvalue())
                             st.session_state.schedule_import_notice = imported
@@ -1944,7 +2101,7 @@ if page in SERVICES:
                         except Exception as exc:
                             st.error(f"修改失败：{exc}")
             action_cols = st.columns(2)
-            if action_cols[0].button("删除所选课程", use_container_width=True):
+            if action_cols[0].button("删除所选课程", width="stretch"):
                 rag.delete_schedule_entry(user, selected_entry_id)
                 st.rerun()
             with action_cols[1]:
@@ -1952,7 +2109,7 @@ if page in SERVICES:
                     st.warning("会删除当前账户的全部课程，其他账户和文档不受影响。")
                     confirm_clear = st.checkbox("我确认清空自己的全部课程", key="confirm_clear_schedule")
                     if st.button(
-                        "确认清空全部课程", disabled=not confirm_clear, use_container_width=True
+                        "确认清空全部课程", disabled=not confirm_clear, width="stretch"
                     ):
                         removed = rag.clear_schedule(user)
                         st.session_state.pop("schedule_pdf_preview", None)
@@ -2005,6 +2162,9 @@ if page in SERVICES:
                         except Exception as exc:
                             st.error(f"发布失败：{exc}")
         activities = rag.get_activities(user)
+        focus_id=st.session_state.pop("event_focus",None)
+        if focus_id:
+            activities=sorted(activities,key=lambda e:e["id"]!=focus_id)
         if not activities:
             st.info("暂无活动。")
         for activity in activities:
@@ -2016,6 +2176,9 @@ if page in SERVICES:
                     + (" · 已取消" if activity["status"] == "cancelled" else "")
                 )
                 st.text(activity["description"])
+                end = datetime.fromisoformat(activity["ends_at"])
+                ended = end <= datetime.now(end.tzinfo)
+                full = activity["enrolled_count"] >= activity["capacity"]
                 cols = st.columns(3)
                 if activity["enrolled"]:
                     if cols[0].button("取消报名", key=f"cancel_activity_{activity['id']}"):
@@ -2025,7 +2188,8 @@ if page in SERVICES:
                         except Exception as exc:
                             st.error(str(exc))
                 elif cols[0].button(
-                    "立即报名", key=f"enroll_activity_{activity['id']}", disabled=activity["status"] != "published"
+                    "已结束" if ended else "名额已满" if full else "立即报名",
+                    key=f"enroll_activity_{activity['id']}", disabled=ended or full or activity["status"] != "published"
                 ):
                     try:
                         rag.enroll_activity(user, activity["id"])
@@ -2038,11 +2202,14 @@ if page in SERVICES:
                         "恢复活动" if activity["status"] == "cancelled" else "取消活动",
                         key=f"activity_status_{activity['id']}",
                     ):
-                        rag.set_activity_status(user, activity["id"], "published" if activity["status"] == "cancelled" else "cancelled")
-                        st.rerun()
+                        try:
+                            rag.set_activity_status(user, activity["id"], "published" if activity["status"] == "cancelled" else "cancelled")
+                            st.rerun()
+                        except ValueError as exc:
+                            st.warning(str(exc))
                     with st.expander("查看报名名单"):
                         participants = rag.get_activity_participants(user, activity["id"])
-                        st.dataframe(participants, use_container_width=True, hide_index=True)
+                        st.dataframe(participants, width="stretch", hide_index=True)
 
     if service_page == "学业规划":
         st.subheader("本地 AI 学业规划表")
@@ -2145,14 +2312,14 @@ if page == "知识治理":
                         x=alt.X("页码:Q", title="原文页码", axis=alt.Axis(tickMinStep=1)),
                         y=alt.Y("date:N", title="日期或时限", sort=None),
                         tooltip=["页码:Q",alt.Tooltip("date:N",title="日期或时限"),alt.Tooltip("context:N",title="原文")])
-                    st.altair_chart(timeline.interactive(bind_y=False), use_container_width=True)
+                    st.altair_chart(timeline.interactive(bind_y=False), width="stretch")
                     st.caption("悬停定位日期所在页，横向缩放可查看相邻条款。")
                 st.dataframe([
                     {
                         "时间": item["date"], "所在页": item.get("page") or "全文",
                         "原文上下文": item["context"],
                     } for item in dates
-                ], use_container_width=True, hide_index=True)
+                ], width="stretch", hide_index=True)
             else:
                 st.caption("没有识别到明确日期，仍请自行检查“日前”“期限内”等相对时间。")
             st.markdown("**新旧规定待核对项**")
@@ -2212,7 +2379,7 @@ if page == "数据看板":
                 st.dataframe([
                     {"问题": item["question"], "提问次数": item["count"]}
                     for item in dashboard["hot_questions"]
-                ], use_container_width=True, hide_index=True)
+                ], width="stretch", hide_index=True)
             else:
                 st.info("所选时间范围内还没有提问。")
         with right:
@@ -2221,7 +2388,7 @@ if page == "数据看板":
                 st.dataframe([
                     {"时间": item["created_at"], "问题": item["question"]}
                     for item in dashboard["unanswered_questions"]
-                ], use_container_width=True, hide_index=True)
+                ], width="stretch", hide_index=True)
                 st.caption("可据此补充缺失制度；模糊问题也可能因为没有资料而被计入。")
             else:
                 st.success("所选时间范围内没有无资料问题。")
@@ -2233,7 +2400,7 @@ if page == "数据看板":
                 tooltip=[alt.Tooltip("date:T", title="日期", format="%Y-%m-%d"), alt.Tooltip("count:Q", title="提问数")])
             st.altair_chart((trend.mark_area(color="#94bca1", opacity=.4)
                              + trend.mark_line(point=True, color="#226448")).interactive(bind_y=False),
-                            use_container_width=True)
+                            width="stretch")
         with st.expander("查看一天中的提问时间分布"):
             st.bar_chart(dashboard["hourly_counts"], x="hour", y="count")
         st.markdown("**最常被引用的来源**")
@@ -2241,7 +2408,7 @@ if page == "数据看板":
             st.dataframe([
                 {"文档": item["source"], "分组": item["group_name"], "被问答使用次数": item["count"]}
                 for item in dashboard["source_usage"]
-            ], use_container_width=True, hide_index=True)
+            ], width="stretch", hide_index=True)
         else:
             st.info("还没有来源使用记录。")
 
@@ -2268,7 +2435,7 @@ if page == "评测中心":
     edited_cases = st.data_editor(
         default_cases,
         num_rows="dynamic",
-        use_container_width=True,
+        width="stretch",
         column_config={
             "question": st.column_config.TextColumn("问题", required=True),
             "expected_source": st.column_config.TextColumn("期望文件名（可空）"),
@@ -2333,12 +2500,12 @@ if page == "评测中心":
                 x=alt.X("用例:Q",axis=alt.Axis(tickMinStep=1)), y=alt.Y("耗时（ms）:Q"),
                 color=alt.condition(highlight, alt.value("#845d91"), alt.value("#c9c2c9")),
                 tooltip=["用例:Q","问题:N","耗时（ms）:Q","命中排名:N"]).add_params(highlight)
-            event = st.altair_chart(chart, key=f"eval_plot_{evaluation['run_id']}", on_select="rerun", use_container_width=True)
+            event = st.altair_chart(chart, key=f"eval_plot_{evaluation['run_id']}", on_select="rerun", width="stretch")
             selected_cases = {entry["用例"] for entry in event.selection.get("selected_cases", []) if "用例" in entry}
             if selected_cases:
                 detail_rows = [row for i, row in enumerate(detail_rows,1) if i in selected_cases]
             st.caption("点击圆点查看该问题的检索明细，双击图面恢复全部。")
-        st.dataframe(detail_rows, use_container_width=True, hide_index=True)
+        st.dataframe(detail_rows, width="stretch", hide_index=True)
 
     previous_runs = rag.get_evaluation_runs(user, limit=20)
     if previous_runs:
@@ -2464,17 +2631,11 @@ if user["role"] == "admin":
                         phases = ["保存原件", "记录版本", "建立检索"]
                         progress_slot = st.empty()
                         track(phases, 0, title="文件入库", slot=progress_slot, busy=True)
-                        filename = rag.save_document(
-                            user, target_group, name, item["content"]
-                        )
-                        track(phases, 1, title="文件入库", slot=progress_slot, busy=True)
-                        rag.set_document_metadata(
-                            user, target_group, filename, academic_year,
-                            effective_date, expiry_date, is_current, replaces,
-                        )
-                        track(phases, 2, title="文件入库", slot=progress_slot, busy=True)
-                        count = rag.index_document(
-                            user, target_group, filename, use_ocr=enable_ocr, allow_keyword_fallback=True
+                        filename, count = rag.import_document(
+                            user, item["group"], name, item["content"], use_ocr=enable_ocr,
+                            academic_year=academic_year, effective_date=effective_date,
+                            expiry_date=expiry_date, is_current=is_current, replaces=replaces,
+                            progress=lambda step: track(phases, step, title="文件入库", slot=progress_slot, busy=True),
                         )
                         track(phases, 3, title="文件已可检索", slot=progress_slot)
                         detail = f"{count} 个切片" if count >= 0 else f"{-count} 个切片可关键词检索，待补向量"
@@ -2509,19 +2670,22 @@ if user["role"] == "admin":
                 st.warning("当前文件都未通过预检，请先处理文件问题。")
             else:
                 run_import_tasks([
-                    {"name": upload.name, "content": upload.getvalue()}
+                    {"name": upload.name, "content": upload.getvalue(), "group": target_group}
                     for upload in ready_uploads
                 ])
 
         if st.session_state.get("import_tasks"):
             st.markdown("**最近一次入库任务**")
             st.dataframe(
-                st.session_state.import_tasks, use_container_width=True, hide_index=True
+                st.session_state.import_tasks, width="stretch", hide_index=True
             )
         failed_imports = st.session_state.get("failed_imports") or []
         if failed_imports:
             st.warning(f"有 {len(failed_imports)} 个文件失败，原文件内容仍保留在本次会话中。")
-            if st.button("仅重试失败文件"):
+            wrong_group = any(item.get("group") != target_group for item in failed_imports)
+            if wrong_group:
+                st.info("请切回原上传分组后重试，避免将文件导入其他分组。")
+            if st.button("仅重试失败文件", disabled=wrong_group):
                 run_import_tasks(failed_imports)
 
         st.divider()
@@ -2576,7 +2740,7 @@ if user["role"] == "admin":
                             st.error(f"保存失败：{exc}")
             col1, col2 = st.columns(2)
             with col1:
-                if st.button("仅重新向量化此文档", use_container_width=True):
+                if st.button("仅重新向量化此文档", width="stretch"):
                     try:
                         with st.spinner("正在更新当前文档的向量……"):
                             count = rag.index_document(
@@ -2587,7 +2751,7 @@ if user["role"] == "admin":
                         st.error(f"重建失败：{exc}")
             with col2:
                 confirm = st.checkbox("确认同时删除原文件和对应向量")
-                if st.button("删除此文档", use_container_width=True, disabled=not confirm):
+                if st.button("删除此文档", width="stretch", disabled=not confirm):
                     try:
                         rag.delete_document(user, selected["group"], selected["filename"])
                         st.success("文档及其向量已删除。")
@@ -2596,46 +2760,50 @@ if user["role"] == "admin":
                         st.error(f"删除失败：{exc}")
 
     if page == "系统维护":
-        with st.expander("新增学生账号 · 用于校内协作"):
-            with st.form("hub_account", clear_on_submit=True):
-                new_user = st.text_input("新账号（小写字母开头）")
-                first = st.text_input("一次性初始密码（至少 10 位）", type="password")
-                if st.form_submit_button("创建学生账号"):
-                    hub_ui.action(hub_ui.Hub(rag,user).add_student,new_user.strip(),first)
-            if st.session_state.pop("hub_notice", None):
-                st.success("已创建，请让本人在首次登录后修改密码。")
-        st.subheader("本机数据备份与恢复")
-        st.caption("完整备份包含数据库、原始文档和本地向量库。备份含账户密码哈希和私人内容，请妥善保存，不要上传到公开仓库。")
-        if st.button("生成完整备份", type="primary"):
-            try:
-                with st.spinner("正在检查数据库并打包本机数据，文件较多时需要等待……"):
-                    st.session_state.system_backup = rag.create_full_backup(user)
-                st.success("备份已生成，请下载并保存到安全位置。")
-            except Exception as exc:
-                st.error(f"备份失败：{exc}")
-        if st.session_state.get("system_backup"):
-            st.download_button(
-                "下载完整备份 ZIP", data=st.session_state.system_backup,
-                file_name=f"校务通_完整备份_{datetime.now():%Y%m%d_%H%M%S}.zip",
-                mime="application/zip",
-            )
-        with st.expander("从完整备份恢复（会替换当前数据）"):
-            st.warning("恢复会替换当前数据库、文档和向量库。系统会检查路径安全和数据库完整性，失败时尝试回滚；仍建议先下载一份当前备份。")
-            restore_file = st.file_uploader("选择校务通完整备份 ZIP", type=["zip"], key="restore_backup_file")
-            confirm_restore = st.checkbox("我确认用备份替换当前本机数据", key="confirm_restore_backup")
-            if st.button(
-                "开始恢复", disabled=not restore_file or not confirm_restore,
-                key="start_restore_backup",
-            ):
+        panel = st.expander("用户账号", icon=":material/manage_accounts:", key="accounts_panel", on_change="rerun")
+        if panel.open:
+            with panel:
                 try:
-                    with st.spinner("正在校验并恢复备份……"):
-                        rag.restore_full_backup(user, restore_file.getvalue())
-                    get_rag.clear()
-                    st.session_state.clear()
-                    st.session_state.login_notice = "备份已恢复，请使用备份中的账户和新密码重新登录。"
-                    st.rerun()
+                    manage_accounts(rag, user, demo_mode)
+                except (ValueError, PermissionError) as exc:
+                    st.error(str(exc))
+                except sqlite3.Error:
+                    st.error("暂时无法读写账号，请稍后重试。")
+        if demo_mode:
+            st.caption("演示数据单独保存。要备份或恢复本机数据，请退出演示后用本机管理员账号登录。")
+        else:
+            st.subheader("本机数据备份与恢复")
+            st.caption("完整备份包含账号与校务数据、制度与审批记录、原始文档和本地向量库。备份含密码哈希和私人内容，请妥善保存，不要上传到公开仓库。备份和恢复时请暂停其他人的写入操作。")
+            if st.button("生成完整备份", type="primary"):
+                try:
+                    with st.spinner("正在检查数据库并打包本机数据，文件较多时需要等待……"):
+                        st.session_state.system_backup = rag.create_full_backup(user)
+                    st.success("备份已生成，请下载并保存到安全位置。")
                 except Exception as exc:
-                    st.error(f"恢复失败，现有数据已保留或已回滚：{exc}")
+                    st.error(f"备份失败：{exc}")
+            if st.session_state.get("system_backup"):
+                st.download_button(
+                    "下载完整备份 ZIP", data=st.session_state.system_backup,
+                    file_name=f"校务通_完整备份_{datetime.now():%Y%m%d_%H%M%S}.zip",
+                    mime="application/zip",
+                )
+            with st.expander("从完整备份恢复（会替换当前数据）"):
+                st.warning("恢复会替换当前数据库、文档和向量库，请先下载当前备份。旧版备份不含制度与审批记录，恢复旧版将保留本机的这部分记录。")
+                restore_file = st.file_uploader("选择校务通完整备份 ZIP", type=["zip"], key="restore_backup_file")
+                confirm_restore = st.checkbox("我确认用备份替换当前本机数据", key="confirm_restore_backup")
+                if st.button(
+                    "开始恢复", disabled=not restore_file or not confirm_restore,
+                    key="start_restore_backup",
+                ) and restore_file is not None and confirm_restore:
+                    try:
+                        with st.spinner("正在校验并恢复备份……"):
+                            restored_version=rag.restore_full_backup(user, restore_file.getvalue())
+                        get_rag.clear()
+                        st.session_state.clear()
+                        st.session_state.login_notice = ("旧版备份已恢复，本机制度与审批记录保持不变。" if restored_version==1 else "备份已恢复。")+"请使用备份中的账号和密码重新登录。"
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"恢复未完成，请核对备份或文件占用情况。{exc}")
 
         st.divider()
         st.subheader("演示数据")
@@ -2650,7 +2818,7 @@ if user["role"] == "admin":
             st.info("当前没有由系统创建的演示数据。")
         demo_cols = st.columns(2)
         if demo_cols[0].button(
-            "添加演示数据", use_container_width=True, disabled=bool(demo_status["count"])
+            "添加演示数据", width="stretch", disabled=bool(demo_status["count"])
         ):
             try:
                 created = rag.create_demo_data(user)
@@ -2660,7 +2828,7 @@ if user["role"] == "admin":
                 st.error(f"添加失败：{exc}")
         confirm_demo_clear = st.checkbox("确认只清除演示数据", key="confirm_demo_clear")
         if demo_cols[1].button(
-            "一键清除演示数据", use_container_width=True,
+            "一键清除演示数据", width="stretch",
             disabled=not demo_status["count"] or not confirm_demo_clear,
         ):
             try:
@@ -2696,7 +2864,7 @@ if user["role"] == "admin":
             cols[2].metric("跳过", skipped)
             states = count_filter([item["结果"] for item in checks], "检查结果", "diagnosis_states")
             st.dataframe([item for item in checks if not states or item["结果"] in states],
-                         use_container_width=True, hide_index=True)
+                         width="stretch", hide_index=True)
             if failed:
                 st.error("存在失败项，请根据说明检查权限或索引。")
             else:
@@ -2735,7 +2903,7 @@ if user["role"] == "admin":
                 }
                 for row in logs
             ]
-            st.dataframe(rows, use_container_width=True, hide_index=True)
+            st.dataframe(rows, width="stretch", hide_index=True)
         else:
             st.info("暂无审计记录。")
 
